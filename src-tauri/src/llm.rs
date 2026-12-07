@@ -2,7 +2,7 @@
 //! Для длинных материалов используется схема «сжать по частям, затем объединить»,
 //! чтобы укладываться в контекст локальных моделей.
 
-use crate::db::Settings;
+use crate::db::{Chapter, NewFact, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -11,10 +11,12 @@ use std::time::Duration;
 #[serde(default)]
 pub struct Digest {
     pub title: String,
+    pub topic: String,
     pub summary: String,
     pub verdict: String,
     pub verdict_reason: String,
-    pub facts: Vec<crate::db::Fact>,
+    pub chapters: Vec<Chapter>,
+    pub facts: Vec<NewFact>,
     pub cards: Vec<QA>,
 }
 
@@ -28,19 +30,28 @@ pub struct QA {
 pub struct LearnerContext {
     pub skill: Option<crate::db::Skill>,
     pub known_facts: Vec<String>,
+    pub topics: Vec<String>,
+    /// Подсказка для темы (например, название курса или папки)
+    pub topic_hint: String,
     pub language: String,
 }
 
-/// Что отдаём модели: готовый текст или ссылку на видео (только Gemini умеет смотреть YouTube напрямую).
+/// Что отдаём модели.
 pub enum Material<'a> {
     Text { title: &'a str, text: &'a str },
+    /// Только Gemini умеет смотреть YouTube напрямую
     YoutubeVideo { url: &'a str },
+    /// Файл, загруженный в Gemini Files API (аудио локального видео)
+    GeminiFile { title: &'a str, uri: &'a str, mime: &'a str },
+    /// Книга: главы целиком
+    Book { title: &'a str, chapters: &'a [(String, String)] },
 }
 
-fn client(proxy: &str) -> Result<reqwest::Client, String> {
+pub fn client(proxy: &str) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .connect_timeout(Duration::from_secs(20));
+        .timeout(Duration::from_secs(900))
+        .connect_timeout(Duration::from_secs(20))
+        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36");
     if !proxy.trim().is_empty() {
         b = b.proxy(reqwest::Proxy::all(proxy.trim()).map_err(|e| format!("Неверный адрес прокси: {e}"))?);
     }
@@ -60,7 +71,7 @@ const SYSTEM: &str = "Ты помощник для ускоренного обу
 очевидные вещи, оставить только новое и полезное для ученика. Пиши кратко и по делу. \
 Отвечай строго одним JSON-объектом без пояснений и без markdown-обёртки.";
 
-fn digest_prompt(ctx: &LearnerContext, title: &str) -> String {
+fn learner_block(ctx: &LearnerContext) -> String {
     let mut p = String::new();
     if let Some(s) = &ctx.skill {
         p.push_str(&format!("Навык ученика: {}.\n", s.name));
@@ -71,6 +82,11 @@ fn digest_prompt(ctx: &LearnerContext, title: &str) -> String {
             p.push_str(&format!("Цель: {}.\n", s.goal));
         }
     }
+    p
+}
+
+fn digest_prompt(ctx: &LearnerContext, title: &str, book: bool) -> String {
+    let mut p = learner_block(ctx);
     if !ctx.known_facts.is_empty() {
         p.push_str("Ученик УЖЕ знает следующее, не повторяй эти факты и не делай по ним карточки:\n");
         for f in &ctx.known_facts {
@@ -82,50 +98,295 @@ fn digest_prompt(ctx: &LearnerContext, title: &str) -> String {
     if !title.is_empty() {
         p.push_str(&format!("Материал: «{title}».\n"));
     }
+    if ctx.topics.is_empty() {
+        p.push_str("Тем у ученика пока нет.\n");
+    } else {
+        p.push_str(&format!("Существующие темы ученика: {}.\n", ctx.topics.join("; ")));
+    }
+    if !ctx.topic_hint.trim().is_empty() {
+        p.push_str(&format!("Подсказка для темы: материал из «{}».\n", ctx.topic_hint.trim()));
+    }
+    let chapters = if book {
+        r#"
+  "chapters": [{"title": "название главы", "verdict": "read | skim | skip", "reason": "зачем читать или почему можно пропустить"}],"#
+    } else {
+        ""
+    };
     p.push_str(&format!(
         r#"Язык ответа: {lang}.
 Верни JSON такого вида:
 {{
   "title": "короткое понятное название материала",
+  "topic": "тема, к которой относится материал",
   "summary": "конспект в markdown: 5-12 пунктов, только суть, с примерами кода или формулами, если они важны",
   "verdict": "watch | skim | skip",
-  "verdict_reason": "одно предложение: стоит ли тратить время на оригинал с учётом уровня и цели ученика, и какие части смотреть",
+  "verdict_reason": "одно предложение: стоит ли тратить время на оригинал с учётом уровня и цели ученика, и какие части смотреть",{chapters}
   "facts": [{{"text": "один конкретный новый факт или приём", "importance": "high | medium | low"}}],
   "cards": [{{"question": "вопрос для самопроверки", "answer": "краткий точный ответ"}}]
 }}
+Правила для topic: это широкая тема на 1-3 слова, в которую со временем попадут десятки материалов \
+(например «Алгоритмы», «Оконные функции SQL», «Индексы БД»), а не название конкретного видео. \
+Если материал подходит к существующей теме, верни её название в точности. Новую тему создавай, только если ни одна не подходит.
 Правила: facts от 3 до 15, только действительно полезное. cards от 3 до 12, каждая проверяет одну мысль, \
 вопросы на понимание и применение, а не на запоминание формулировок. Если материал пустой или бесполезный, \
 верни verdict "skip" и пустые списки."#,
         lang = ctx.language
     ));
+    if book {
+        p.push_str("\nДля книги оцени каждую главу: read — читать целиком, skim — просмотреть, skip — пропустить с учётом уровня и цели. verdict для всей книги: watch означает «читать целиком».");
+    }
     p
 }
 
 /// Главная функция: делает выжимку материала.
 pub async fn digest(s: &Settings, ctx: &LearnerContext, material: Material<'_>) -> Result<Digest, String> {
     let http = client(&s.proxy)?;
-    match material {
+    let raw = match material {
         Material::YoutubeVideo { url } => {
             if s.provider != "gemini" {
                 return Err("У видео нет субтитров. Смотреть видео напрямую умеет только Gemini: выберите его в настройках.".into());
             }
-            let prompt = digest_prompt(ctx, "");
-            let parts = vec![json!({"fileData": {"fileUri": url}}), json!({"text": prompt})];
-            let raw = gemini(&http, s, SYSTEM, parts, true).await?;
-            parse_digest(&raw)
+            let parts = vec![json!({"fileData": {"fileUri": url}}), json!({"text": digest_prompt(ctx, "", false)})];
+            gemini(&http, s, SYSTEM, parts, true).await?
+        }
+        Material::GeminiFile { title, uri, mime } => {
+            let parts = vec![
+                json!({"fileData": {"fileUri": uri, "mimeType": mime}}),
+                json!({"text": format!("Это аудиодорожка учебного видео.\n{}", digest_prompt(ctx, title, false))}),
+            ];
+            gemini(&http, s, SYSTEM, parts, true).await?
         }
         Material::Text { title, text } => {
+            let body = fit(&http, s, ctx, text).await?;
+            let prompt = format!("{}\n\n=== МАТЕРИАЛ ===\n{}", digest_prompt(ctx, title, false), body);
+            complete(&http, s, SYSTEM, &prompt, true).await?
+        }
+        Material::Book { title, chapters } => {
+            let mut text = String::new();
+            for (i, (t, body)) in chapters.iter().enumerate() {
+                text.push_str(&format!("\n\n=== ГЛАВА {}: {} ===\n{}", i + 1, t, body));
+            }
             let limit = max_chars(s);
-            let body: String = if text.chars().count() > limit {
-                condense(&http, s, ctx, text, limit).await?
+            let body = if text.chars().count() > limit {
+                // Слишком длинно: для оценки глав хватит их начала.
+                let per = (limit / chapters.len().max(1)).max(1_500);
+                let mut short = String::new();
+                for (i, (t, b)) in chapters.iter().enumerate() {
+                    let head: String = b.chars().take(per).collect();
+                    short.push_str(&format!("\n\n=== ГЛАВА {}: {} (начало) ===\n{}", i + 1, t, head));
+                }
+                short.chars().take(limit).collect()
             } else {
-                text.to_string()
+                text
             };
-            let prompt = format!("{}\n\n=== МАТЕРИАЛ ===\n{}", digest_prompt(ctx, title), body);
-            let raw = complete(&http, s, SYSTEM, &prompt, true).await?;
-            parse_digest(&raw)
+            let prompt = format!("{}\n\n=== КНИГА ===\n{}", digest_prompt(ctx, title, true), body);
+            complete(&http, s, SYSTEM, &prompt, true).await?
+        }
+    };
+    parse_digest(&raw)
+}
+
+async fn fit(http: &reqwest::Client, s: &Settings, ctx: &LearnerContext, text: &str) -> Result<String, String> {
+    let limit = max_chars(s);
+    if text.chars().count() > limit {
+        condense(http, s, ctx, text, limit).await
+    } else {
+        Ok(text.to_string())
+    }
+}
+
+/// Общий конспект темы из конспектов всех её материалов.
+pub async fn topic_overview(
+    s: &Settings,
+    ctx: &LearnerContext,
+    topic: &str,
+    materials: &[(String, String, Vec<String>)],
+) -> Result<String, String> {
+    let http = client(&s.proxy)?;
+    let mut body = String::new();
+    for (i, (title, summary, facts)) in materials.iter().enumerate() {
+        body.push_str(&format!("\n\n### Материал {}: {}\n{}\n", i + 1, title, summary));
+        for f in facts {
+            body.push_str(&format!("- {f}\n"));
         }
     }
+    let body = fit(&http, s, ctx, &body).await?;
+    let prompt = format!(
+        "{}Тема: «{topic}». Ниже конспекты всех изученных по ней материалов.\n\
+Собери из них единый структурированный конспект темы на языке «{lang}» в markdown:\n\
+- разбей на логичные разделы с заголовками ## в порядке изучения, от основ к сложному;\n\
+- объедини повторы, оставь лучшие формулировки и примеры кода;\n\
+- в конце раздел «## Пробелы»: что важного по теме ещё не покрыто этими материалами с учётом цели ученика.\n\
+Не упоминай номера материалов. Верни только markdown без вступлений.\n\n{body}",
+        learner_block(ctx),
+        lang = ctx.language
+    );
+    let out = complete(&http, s, "Ты опытный преподаватель и составляешь лаконичные структурированные конспекты.", &prompt, false).await?;
+    Ok(strip_fence(&out))
+}
+
+fn strip_fence(s: &str) -> String {
+    let t = s.trim();
+    if let Some(rest) = t.strip_prefix("```markdown").or_else(|| t.strip_prefix("```md")).or_else(|| t.strip_prefix("```")) {
+        return rest.trim_end().trim_end_matches("```").trim().to_string();
+    }
+    t.to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct NewsScore {
+    pub n: usize,
+    pub relevance: f64,
+    pub reason: String,
+}
+
+/// Оценивает полезность новостей для ученика: 0..1 и короткая причина.
+pub async fn rank_news(s: &Settings, ctx: &LearnerContext, items: &[(String, String)]) -> Result<Vec<NewsScore>, String> {
+    let http = client(&s.proxy)?;
+    let mut list = String::new();
+    for (i, (title, snippet)) in items.iter().enumerate() {
+        let sn: String = snippet.chars().take(300).collect();
+        list.push_str(&format!("{}. {} — {}\n", i + 1, title, sn));
+    }
+    let prompt = format!(
+        "{}Оцени, насколько каждая новость полезна ученику для его цели. Реклама, анонсы скидок, \
+слухи и повторы получают 0. Верни JSON: {{\"items\": [{{\"n\": номер, \"relevance\": число от 0 до 1, \"reason\": \"до 12 слов на языке «{}»\"}}]}}\n\n{}",
+        learner_block(ctx),
+        ctx.language,
+        list
+    );
+    let raw = complete(&http, s, SYSTEM, &prompt, true).await?;
+    let v = extract_json(&raw)?;
+    let items: Vec<NewsScore> = serde_json::from_value(v.get("items").cloned().unwrap_or(json!([]))).unwrap_or_default();
+    Ok(items)
+}
+
+/// Эмбеддинги для поиска повторов. None — если ни один провайдер эмбеддингов не настроен.
+pub async fn embed(s: &Settings, texts: &[String]) -> Result<Option<Vec<Vec<f32>>>, String> {
+    if texts.is_empty() || s.embeddings_off {
+        return Ok(Some(vec![]));
+    }
+    if !s.gemini_api_key.trim().is_empty() {
+        let http = client(&s.proxy)?;
+        let mut out = Vec::with_capacity(texts.len());
+        for chunk in texts.chunks(100) {
+            let requests: Vec<Value> = chunk
+                .iter()
+                .map(|t| {
+                    json!({
+                        "model": "models/gemini-embedding-001",
+                        "content": {"parts": [{"text": t}]},
+                        "taskType": "SEMANTIC_SIMILARITY",
+                        "outputDimensionality": 768
+                    })
+                })
+                .collect();
+            let resp = http
+                .post("https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-001:batchEmbedContents")
+                .header("x-goog-api-key", s.gemini_api_key.trim())
+                .json(&json!({"requests": requests}))
+                .send()
+                .await
+                .map_err(|e| net_err("Gemini embeddings", e))?;
+            let status = resp.status();
+            let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+            if !status.is_success() {
+                let msg = v.pointer("/error/message").and_then(Value::as_str).unwrap_or("ошибка");
+                return Err(format!("Gemini embeddings {status}: {msg}"));
+            }
+            for e in v.get("embeddings").and_then(Value::as_array).cloned().unwrap_or_default() {
+                out.push(to_f32(e.get("values")));
+            }
+        }
+        return Ok(Some(out));
+    }
+    if s.provider == "ollama" {
+        let base = s.ollama_url.trim().trim_end_matches('/');
+        let local = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(600)).build().map_err(|e| e.to_string())?;
+        let resp = local
+            .post(format!("{base}/api/embed"))
+            .json(&json!({"model": s.ollama_embed_model.trim(), "input": texts}))
+            .send()
+            .await
+            .map_err(|e| format!("Ollama embeddings: {e}"))?;
+        let status = resp.status();
+        let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+        if !status.is_success() {
+            let msg = v.get("error").and_then(Value::as_str).unwrap_or("ошибка");
+            return Err(format!("Ollama embeddings {status}: {msg} (выполните ollama pull {})", s.ollama_embed_model));
+        }
+        let out = v.get("embeddings").and_then(Value::as_array).cloned().unwrap_or_default();
+        return Ok(Some(out.iter().map(|e| to_f32(Some(e))).collect()));
+    }
+    Ok(None)
+}
+
+fn to_f32(v: Option<&Value>) -> Vec<f32> {
+    v.and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_f64).map(|x| x as f32).collect())
+        .unwrap_or_default()
+}
+
+/// Загружает файл в Gemini Files API и ждёт, пока он станет доступен. Возвращает URI.
+pub async fn gemini_upload(s: &Settings, path: &std::path::Path, mime: &str) -> Result<String, String> {
+    if s.gemini_api_key.trim().is_empty() {
+        return Err("Для расшифровки через Gemini нужен ключ Gemini API.".into());
+    }
+    let http = client(&s.proxy)?;
+    let bytes = tokio::fs::read(path).await.map_err(|e| e.to_string())?;
+    let key = s.gemini_api_key.trim();
+    let start = http
+        .post("https://generativelanguage.googleapis.com/upload/v1beta/files")
+        .header("x-goog-api-key", key)
+        .header("X-Goog-Upload-Protocol", "resumable")
+        .header("X-Goog-Upload-Command", "start")
+        .header("X-Goog-Upload-Header-Content-Length", bytes.len().to_string())
+        .header("X-Goog-Upload-Header-Content-Type", mime)
+        .json(&json!({"file": {"display_name": "lesson-audio"}}))
+        .send()
+        .await
+        .map_err(|e| net_err("Gemini upload", e))?;
+    if !start.status().is_success() {
+        let st = start.status();
+        let t = start.text().await.unwrap_or_default();
+        return Err(format!("Gemini upload {st}: {t}"));
+    }
+    let upload_url = start
+        .headers()
+        .get("x-goog-upload-url")
+        .and_then(|v| v.to_str().ok())
+        .ok_or("Gemini не вернул адрес загрузки")?
+        .to_string();
+    let resp = http
+        .post(upload_url)
+        .header("X-Goog-Upload-Offset", "0")
+        .header("X-Goog-Upload-Command", "upload, finalize")
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| net_err("Gemini upload", e))?;
+    let v: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let uri = v.pointer("/file/uri").and_then(Value::as_str).ok_or_else(|| format!("Gemini upload: {v}"))?.to_string();
+    let name = v.pointer("/file/name").and_then(Value::as_str).unwrap_or_default().to_string();
+    // Файл обрабатывается асинхронно.
+    for _ in 0..60 {
+        let st: Value = http
+            .get(format!("https://generativelanguage.googleapis.com/v1beta/{name}"))
+            .header("x-goog-api-key", key)
+            .send()
+            .await
+            .map_err(|e| net_err("Gemini files", e))?
+            .json()
+            .await
+            .map_err(|e| e.to_string())?;
+        match st.get("state").and_then(Value::as_str) {
+            Some("ACTIVE") => return Ok(uri),
+            Some("FAILED") => return Err("Gemini не смог обработать аудио".into()),
+            _ => tokio::time::sleep(Duration::from_secs(3)).await,
+        }
+    }
+    Err("Gemini слишком долго обрабатывает аудио".into())
 }
 
 /// Сжимает слишком длинный текст: делит на части и из каждой извлекает конспект.
@@ -154,9 +415,28 @@ async fn condense(http: &reqwest::Client, s: &Settings, ctx: &LearnerContext, te
 async fn complete(http: &reqwest::Client, s: &Settings, system: &str, prompt: &str, json_mode: bool) -> Result<String, String> {
     match s.provider.as_str() {
         "gemini" => gemini(http, s, system, vec![json!({"text": prompt})], json_mode).await,
-        "openrouter" => openrouter(http, s, system, prompt).await,
+        "openrouter" => with_retry(|| openrouter(http, s, system, prompt)).await,
         "ollama" => ollama(s, system, prompt, json_mode).await,
         other => Err(format!("Неизвестный провайдер: {other}")),
+    }
+}
+
+/// Перегрузка (429/5xx) у облачных моделей обычно проходит за секунды: повторяем с паузой.
+async fn with_retry<F, Fut>(mut f: F) -> Result<String, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let delays = [3u64, 8, 20];
+    let mut attempt = 0;
+    loop {
+        match f().await {
+            Err(err) if attempt < delays.len() && is_transient(&err) => {
+                tokio::time::sleep(Duration::from_secs(delays[attempt])).await;
+                attempt += 1;
+            }
+            other => return other,
+        }
     }
 }
 
@@ -198,18 +478,7 @@ async fn gemini_once(
     if s.gemini_api_key.trim().is_empty() {
         return Err("Не указан ключ Gemini API (Настройки).".into());
     }
-    // Перегрузка (429/500/503) у Google обычно проходит за секунды: повторяем с паузой.
-    let delays = [3u64, 8, 20];
-    let mut attempt = 0;
-    loop {
-        match gemini_request(http, s, model, system, &parts, json_mode).await {
-            Err(err) if attempt < delays.len() && is_transient(&err) => {
-                tokio::time::sleep(Duration::from_secs(delays[attempt])).await;
-                attempt += 1;
-            }
-            other => return other,
-        }
-    }
+    with_retry(|| gemini_request(http, s, model, system, &parts, json_mode)).await
 }
 
 fn is_transient(err: &str) -> bool {
@@ -340,18 +609,28 @@ fn net_err(who: &str, e: reqwest::Error) -> String {
 }
 
 /// Достаёт JSON из ответа модели, даже если он обёрнут в ```json или окружён текстом.
-pub fn parse_digest(raw: &str) -> Result<Digest, String> {
+fn extract_json(raw: &str) -> Result<Value, String> {
     let start = raw.find('{');
     let end = raw.rfind('}');
     let slice = match (start, end) {
         (Some(a), Some(b)) if b > a => &raw[a..=b],
         _ => return Err(format!("Модель вернула не JSON: {}", raw.chars().take(300).collect::<String>())),
     };
-    let mut d: Digest = serde_json::from_str(slice).map_err(|e| format!("Не удалось разобрать ответ модели: {e}"))?;
+    serde_json::from_str(slice).map_err(|e| format!("Не удалось разобрать ответ модели: {e}"))
+}
+
+pub fn parse_digest(raw: &str) -> Result<Digest, String> {
+    let mut d: Digest = serde_json::from_value(extract_json(raw)?).map_err(|e| format!("Неожиданный формат ответа модели: {e}"))?;
     d.verdict = match d.verdict.trim().to_lowercase().as_str() {
         v @ ("watch" | "skim" | "skip") => v.to_string(),
         _ => "skim".to_string(),
     };
+    for c in &mut d.chapters {
+        c.verdict = match c.verdict.trim().to_lowercase().as_str() {
+            v @ ("read" | "skim" | "skip") => v.to_string(),
+            _ => "skim".to_string(),
+        };
+    }
     d.facts.retain(|f| !f.text.trim().is_empty());
     d.cards.retain(|c| !c.question.trim().is_empty() && !c.answer.trim().is_empty());
     Ok(d)
