@@ -10,6 +10,7 @@ export interface Settings {
   openrouter_model: string;
   ollama_url: string;
   ollama_model: string;
+  ollama_embed_model: string;
   proxy: string;
   ytdlp_path: string;
   sub_langs: string;
@@ -18,6 +19,16 @@ export interface Settings {
   output_language: string;
   desired_retention: number;
   new_cards_per_day: number;
+  max_parallel: number;
+  topic_overview_manual: boolean;
+  embeddings_off: boolean;
+  dup_threshold: number;
+  auto_process_tabs: boolean;
+  bridge_token: string;
+  transcriber: "gemini" | "whisper";
+  ffmpeg_path: string;
+  whisper_cli_path: string;
+  whisper_model_path: string;
 }
 
 export interface Skill {
@@ -25,32 +36,75 @@ export interface Skill {
   name: string;
   level: string;
   goal: string;
+  feeds: string;
   created_at: string;
 }
 
-export interface Fact {
-  text: string;
-  importance: string;
-}
-
-export interface Source {
+export interface Topic {
   id: number;
   skill_id: number | null;
   skill_name: string | null;
-  kind: "youtube" | "text";
+  name: string;
+  overview: string;
+  overview_at: string;
+  note_path: string;
+  created_at: string;
+  source_count: number;
+  fact_count: number;
+  card_count: number;
+  minutes: number;
+  last_added: string;
+}
+
+export interface Fact {
+  id: number;
+  text: string;
+  importance: string;
+  known: boolean;
+  source_id: number;
+}
+
+export interface Chapter {
+  title: string;
+  verdict: "read" | "skim" | "skip";
+  reason: string;
+}
+
+export type SourceKind = "youtube" | "article" | "text" | "book" | "video";
+
+export interface SourceItem {
+  id: number;
+  skill_id: number | null;
+  skill_name: string | null;
+  topic_id: number | null;
+  topic_name: string | null;
+  kind: SourceKind;
   url: string;
   title: string;
   duration_sec: number;
-  content_chars: number;
   status: "processing" | "done" | "error";
+  verdict: "" | "watch" | "skim" | "skip";
+  novelty: number;
+  created_at: string;
+}
+
+export interface Source extends SourceItem {
+  content_chars: number;
   error: string;
   summary: string;
-  verdict: "" | "watch" | "skim" | "skip";
   verdict_reason: string;
   facts: Fact[];
+  chapters: Chapter[];
   note_path: string;
-  created_at: string;
+  file_path: string;
   card_count: number;
+}
+
+export interface TopicDetail {
+  topic: Topic;
+  sources: SourceItem[];
+  facts: Fact[];
+  due_cards: number;
 }
 
 export interface QueueCard {
@@ -58,6 +112,7 @@ export interface QueueCard {
   source_id: number | null;
   source_title: string | null;
   skill_name: string | null;
+  topic_name: string | null;
   question: string;
   answer: string;
   due: string;
@@ -66,6 +121,7 @@ export interface QueueCard {
 
 export interface Stats {
   sources_done: number;
+  topics: number;
   cards_total: number;
   due_now: number;
   reviews_today: number;
@@ -73,29 +129,77 @@ export interface Stats {
   video_minutes: number;
   saved_minutes: number;
   skipped_sources: number;
+  known_facts: number;
+  inbox: number;
   retention_30d: number | null;
 }
+
+export interface InboxItem {
+  id: number;
+  url: string;
+  title: string;
+  origin: string;
+  added_at: string;
+}
+
+export interface NewsItem {
+  id: number;
+  skill_id: number | null;
+  skill_name: string | null;
+  feed: string;
+  url: string;
+  title: string;
+  snippet: string;
+  published: string;
+  relevance: number;
+  reason: string;
+}
+
+type R<T> = { Ok?: T; Err?: string };
 
 export const api = {
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (settings: Settings) => invoke<Settings>("save_settings", { settings }),
-  checkTools: () => invoke<{ ytdlp: { Ok?: string; Err?: string } }>("check_tools"),
+  checkTools: () => invoke<{ ytdlp: R<string>; ffmpeg: R<string>; whisper: R<string>; bridge: R<string> }>("check_tools"),
+  bridgeInfo: () => invoke<{ port: number; token: string; error: string | null }>("bridge_info"),
 
   listSkills: () => invoke<Skill[]>("list_skills"),
-  saveSkill: (skill: { id: number | null; name: string; level: string; goal: string }) =>
+  saveSkill: (skill: { id: number | null; name: string; level: string; goal: string; feeds: string }) =>
     invoke<number>("save_skill", { skill }),
   deleteSkill: (id: number) => invoke<void>("delete_skill", { id }),
 
-  listSources: () => invoke<Source[]>("list_sources"),
+  listTopics: () => invoke<Topic[]>("list_topics"),
+  getTopic: (id: number) => invoke<TopicDetail | null>("get_topic", { id }),
+  createTopic: (name: string, skillId: number | null) => invoke<number>("create_topic", { name, skillId }),
+  renameTopic: (id: number, name: string, skillId: number | null) => invoke<void>("rename_topic", { id, name, skillId }),
+  mergeTopics: (from: number, into: number) => invoke<void>("merge_topics", { from, into }),
+  deleteTopic: (id: number) => invoke<void>("delete_topic", { id }),
+  refreshTopicOverview: (id: number) => invoke<void>("refresh_topic_overview", { id }),
+  exportTopic: (id: number) => invoke<string>("export_topic", { id }),
+
+  listSources: (topicId: number | null = null) => invoke<SourceItem[]>("list_sources", { topicId }),
   getSource: (id: number) => invoke<Source | null>("get_source", { id }),
   deleteSource: (id: number) => invoke<void>("delete_source", { id }),
-  addYoutube: (url: string, skillId: number | null) => invoke<number>("add_youtube", { url, skillId }),
+  addUrl: (url: string, skillId: number | null) => invoke<number[]>("add_url", { url, skillId }),
   addText: (title: string, text: string, url: string, skillId: number | null) =>
     invoke<number>("add_text", { title, text, url, skillId }),
+  addFiles: (paths: string[], skillId: number | null) => invoke<number[]>("add_files", { paths, skillId }),
+  addCourseFolder: (path: string, skillId: number | null) => invoke<number[]>("add_course_folder", { path, skillId }),
   retrySource: (id: number) => invoke<void>("retry_source", { id }),
+  setSourceTopic: (id: number, topicId: number | null, newTopic: string | null) =>
+    invoke<void>("set_source_topic", { id, topicId, newTopic }),
   exportToObsidian: (id: number) => invoke<string>("export_to_obsidian", { id }),
 
-  reviewQueue: () => invoke<{ cards: QueueCard[]; new_left_today: number }>("review_queue"),
+  listInbox: () => invoke<InboxItem[]>("list_inbox"),
+  processInbox: (ids: number[], skillId: number | null) => invoke<number>("process_inbox", { ids, skillId }),
+  hideInbox: (ids: number[]) => invoke<void>("hide_inbox", { ids }),
+
+  listNews: (minRelevance: number) => invoke<NewsItem[]>("list_news", { minRelevance }),
+  refreshNews: () => invoke<{ added: number; errors: string[] }>("refresh_news"),
+  newsAction: (id: number, action: "add" | "hide") => invoke<void>("news_action", { id, action }),
+
+  reviewQueue: (topicId: number | null = null) =>
+    invoke<{ cards: QueueCard[]; new_left_today: number }>("review_queue", { topicId }),
   reviewCard: (id: number, rating: 1 | 2 | 3 | 4) => invoke<void>("review_card", { id, rating }),
   updateCard: (id: number, question: string, answer: string, suspended: boolean) =>
     invoke<void>("update_card", { id, question, answer, suspended }),
@@ -123,3 +227,18 @@ export function fmtMinutes(min: number): string {
   const m = min % 60;
   return m ? `${h} ч ${m} мин` : `${h} ч`;
 }
+
+export const KIND_ICON: Record<SourceKind, string> = {
+  youtube: "▶",
+  article: "📰",
+  text: "📝",
+  book: "📚",
+  video: "🎬",
+};
+
+export const VERDICT: Record<string, { label: string; cls: string }> = {
+  watch: { label: "Смотреть целиком", cls: "v-watch" },
+  skim: { label: "Хватит конспекта", cls: "v-skim" },
+  skip: { label: "Можно пропустить", cls: "v-skip" },
+  read: { label: "Читать", cls: "v-watch" },
+};

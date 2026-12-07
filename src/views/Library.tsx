@@ -1,29 +1,60 @@
 import { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import { api, errText, fmtMinutes, Skill, Source } from "../api";
-import { renderMarkdown } from "../markdown";
+import { open } from "@tauri-apps/plugin-dialog";
+import { api, errText, Skill, SourceItem, Topic } from "../api";
+import SourceDetail from "../components/SourceDetail";
+import SourceRow from "../components/SourceRow";
 
-const VERDICT: Record<string, { label: string; cls: string }> = {
-  watch: { label: "Смотреть целиком", cls: "v-watch" },
-  skim: { label: "Хватит конспекта", cls: "v-skim" },
-  skip: { label: "Можно пропустить", cls: "v-skip" },
-};
+type Mode = "links" | "files" | "course" | "text";
 
-export default function Library({ skills }: { skills: Skill[] }) {
-  const [sources, setSources] = useState<Source[]>([]);
-  const [selected, setSelected] = useState<number | null>(null);
-  const [mode, setMode] = useState<"youtube" | "text">("youtube");
-  const [url, setUrl] = useState("");
-  const [title, setTitle] = useState("");
-  const [text, setText] = useState("");
+export function useSkillChoice(skills: Skill[]) {
   const [skillId, setSkillId] = useState<number | null>(() => {
     const saved = localStorage.getItem("lastSkill");
     return saved ? Number(saved) : null;
   });
+  useEffect(() => {
+    if (skillId != null && skills.length && !skills.some((s) => s.id === skillId)) setSkillId(null);
+  }, [skills, skillId]);
+  const choose = (id: number | null) => {
+    setSkillId(id);
+    localStorage.setItem("lastSkill", id == null ? "" : String(id));
+  };
+  return [skillId, choose] as const;
+}
+
+export function SkillSelect({ skills, value, onChange }: { skills: Skill[]; value: number | null; onChange: (v: number | null) => void }) {
+  return (
+    <select value={value ?? ""} onChange={(e) => onChange(e.target.value ? Number(e.target.value) : null)}>
+      <option value="">Без навыка</option>
+      {skills.map((s) => (
+        <option key={s.id} value={s.id}>
+          {s.name}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+export default function Library({
+  skills,
+  topics,
+  onOpenTopic,
+  focus,
+}: {
+  skills: Skill[];
+  topics: Topic[];
+  onOpenTopic: (id: number) => void;
+  focus: number | null;
+}) {
+  const [sources, setSources] = useState<SourceItem[]>([]);
+  const [selected, setSelected] = useState<number | null>(focus);
+  const [mode, setMode] = useState<Mode>("links");
+  const [links, setLinks] = useState("");
+  const [title, setTitle] = useState("");
+  const [text, setText] = useState("");
+  const [skillId, setSkillId] = useSkillChoice(skills);
   const [error, setError] = useState("");
-  const [info, setInfo] = useState("");
-  const [filter, setFilter] = useState<number | "all">("all");
+  const [filter, setFilter] = useState("");
 
   const reload = useCallback(() => api.listSources().then(setSources).catch((e) => setError(errText(e))), []);
 
@@ -35,121 +66,130 @@ export default function Library({ skills }: { skills: Skill[] }) {
     };
   }, [reload]);
 
-  useEffect(() => {
-    if (skillId != null && !skills.some((s) => s.id === skillId)) setSkillId(null);
-  }, [skills, skillId]);
+  useEffect(() => setSelected(focus), [focus]);
 
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const wrap = async (f: () => Promise<number[] | number>) => {
     setError("");
-    setInfo("");
     try {
-      const id =
-        mode === "youtube" ? await api.addYoutube(url, skillId) : await api.addText(title, text, url, skillId);
-      localStorage.setItem("lastSkill", skillId == null ? "" : String(skillId));
-      setUrl("");
-      setTitle("");
-      setText("");
-      setSelected(id);
+      const r = await f();
+      const ids = Array.isArray(r) ? r : [r];
+      if (ids.length) setSelected(ids[0]);
       reload();
+      return true;
     } catch (e) {
       setError(errText(e));
+      return false;
     }
   };
 
-  const visible = filter === "all" ? sources : sources.filter((s) => s.skill_id === filter);
-  const current = sources.find((s) => s.id === selected) ?? null;
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (mode === "links" && (await wrap(() => api.addUrl(links, skillId)))) setLinks("");
+    if (mode === "text" && (await wrap(() => api.addText(title, text, "", skillId)))) {
+      setTitle("");
+      setText("");
+    }
+  };
+
+  const pickFiles = async () => {
+    const res = await open({
+      multiple: true,
+      filters: [
+        { name: "Видео, аудио и книги", extensions: ["mp4", "mkv", "webm", "mov", "avi", "m4v", "mp3", "m4a", "wav", "ogg", "flac", "pdf", "epub", "txt", "md"] },
+      ],
+    });
+    const paths = Array.isArray(res) ? res : res ? [res] : [];
+    if (paths.length) await wrap(() => api.addFiles(paths, skillId));
+  };
+
+  const pickCourse = async () => {
+    const res = await open({ directory: true });
+    if (typeof res === "string") await wrap(() => api.addCourseFolder(res, skillId));
+  };
+
+  const q = filter.trim().toLowerCase();
+  const visible = q
+    ? sources.filter((s) => (s.title + " " + (s.topic_name ?? "") + " " + s.url).toLowerCase().includes(q))
+    : sources;
 
   return (
     <div className="page library">
       <h1>Материалы</h1>
       <form className="card add-form" onSubmit={submit}>
         <div className="seg">
-          <button type="button" className={mode === "youtube" ? "on" : ""} onClick={() => setMode("youtube")}>
-            YouTube
-          </button>
-          <button type="button" className={mode === "text" ? "on" : ""} onClick={() => setMode("text")}>
-            Текст / статья / урок курса
-          </button>
+          {(
+            [
+              ["links", "Ссылки"],
+              ["files", "Файлы и книги"],
+              ["course", "Папка курса"],
+              ["text", "Текст"],
+            ] as const
+          ).map(([m, label]) => (
+            <button type="button" key={m} className={mode === m ? "on" : ""} onClick={() => setMode(m)}>
+              {label}
+            </button>
+          ))}
         </div>
-        {mode === "youtube" ? (
-          <input
-            placeholder="https://www.youtube.com/watch?v=…"
-            value={url}
-            onChange={(e) => setUrl(e.target.value)}
-            required
+        {mode === "links" && (
+          <textarea
+            rows={2}
+            placeholder="Ссылки на YouTube или статьи, можно несколько, по одной в строке"
+            value={links}
+            onChange={(e) => setLinks(e.target.value)}
           />
-        ) : (
+        )}
+        {mode === "files" && (
+          <p className="muted">
+            Локальные видео и аудио уроков, книги PDF/EPUB/TXT. Для видео нужен ffmpeg, для книг ИИ оценит каждую главу.
+          </p>
+        )}
+        {mode === "course" && (
+          <p className="muted">
+            Выберите папку курса: все видео внутри станут одной темой с названием папки, уроки идут по порядку.
+          </p>
+        )}
+        {mode === "text" && (
           <>
             <input placeholder="Название (необязательно)" value={title} onChange={(e) => setTitle(e.target.value)} />
-            <input placeholder="Ссылка на источник (необязательно)" value={url} onChange={(e) => setUrl(e.target.value)} />
-            <textarea
-              placeholder="Вставьте текст статьи, главы, расшифровку урока…"
-              rows={6}
-              value={text}
-              onChange={(e) => setText(e.target.value)}
-              required
-            />
+            <textarea placeholder="Вставьте текст главы, конспекта, расшифровку урока…" rows={6} value={text} onChange={(e) => setText(e.target.value)} />
           </>
         )}
         <div className="row">
-          <select value={skillId ?? ""} onChange={(e) => setSkillId(e.target.value ? Number(e.target.value) : null)}>
-            <option value="">Без навыка</option>
-            {skills.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
-          <button className="primary" type="submit">
-            Сделать выжимку
-          </button>
+          <SkillSelect skills={skills} value={skillId} onChange={setSkillId} />
+          {mode === "files" ? (
+            <button className="primary" type="button" onClick={pickFiles}>
+              Выбрать файлы…
+            </button>
+          ) : mode === "course" ? (
+            <button className="primary" type="button" onClick={pickCourse}>
+              Выбрать папку…
+            </button>
+          ) : (
+            <button className="primary" type="submit">
+              Сделать выжимку
+            </button>
+          )}
         </div>
         {error && <div className="error">{error}</div>}
       </form>
 
       <div className="split">
         <div className="list">
-          <select value={filter} onChange={(e) => setFilter(e.target.value === "all" ? "all" : Number(e.target.value))}>
-            <option value="all">Все навыки</option>
-            {skills.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.name}
-              </option>
-            ))}
-          </select>
-          {visible.length === 0 && <p className="muted">Пока пусто. Добавьте первое видео выше.</p>}
+          <input placeholder="Поиск по названию и теме" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          {visible.length === 0 && <p className="muted">Пока пусто.</p>}
           {visible.map((s) => (
-            <button
-              key={s.id}
-              className={`item ${selected === s.id ? "active" : ""}`}
-              onClick={() => {
-                setSelected(s.id);
-                setInfo("");
-              }}
-            >
-              <div className="item-title">{s.title || s.url}</div>
-              <div className="item-meta">
-                {s.status === "processing" && <span className="badge busy">обработка…</span>}
-                {s.status === "error" && <span className="badge err">ошибка</span>}
-                {s.status === "done" && s.verdict && (
-                  <span className={`badge ${VERDICT[s.verdict]?.cls}`}>{VERDICT[s.verdict]?.label}</span>
-                )}
-                {s.skill_name && <span className="muted">{s.skill_name}</span>}
-              </div>
-            </button>
+            <SourceRow key={s.id} s={s} active={selected === s.id} onClick={() => setSelected(s.id)} />
           ))}
         </div>
-
         <div className="detail">
-          {!current ? (
+          {selected == null ? (
             <p className="muted">Выберите материал слева.</p>
           ) : (
             <SourceDetail
-              key={current.id}
-              src={current}
-              info={info}
-              onInfo={setInfo}
+              key={selected}
+              id={selected}
+              topics={topics}
+              onOpenTopic={onOpenTopic}
               onDeleted={() => {
                 setSelected(null);
                 reload();
@@ -159,107 +199,5 @@ export default function Library({ skills }: { skills: Skill[] }) {
         </div>
       </div>
     </div>
-  );
-}
-
-function SourceDetail({
-  src,
-  info,
-  onInfo,
-  onDeleted,
-}: {
-  src: Source;
-  info: string;
-  onInfo: (s: string) => void;
-  onDeleted: () => void;
-}) {
-  const v = VERDICT[src.verdict];
-  const readMin = Math.max(1, Math.round((src.summary.length + src.facts.reduce((a, f) => a + f.text.length, 0)) / 1000));
-
-  const run = async (f: () => Promise<unknown>) => {
-    onInfo("");
-    try {
-      await f();
-    } catch (e) {
-      onInfo(errText(e));
-    }
-  };
-
-  return (
-    <article>
-      <h2>{src.title || src.url}</h2>
-      <div className="row wrap">
-        {src.url && (
-          <button className="link" onClick={() => run(() => openUrl(src.url))}>
-            Открыть источник
-          </button>
-        )}
-        {src.duration_sec > 0 && (
-          <span className="muted">
-            видео {fmtMinutes(Math.round(src.duration_sec / 60))} → чтение ≈ {readMin} мин
-          </span>
-        )}
-      </div>
-
-      {src.status === "processing" && <p className="busy-text">ИИ разбирает материал… Можно переключиться на другие вкладки.</p>}
-      {src.error && <div className="error">{src.error}</div>}
-
-      {src.status === "done" && (
-        <>
-          {v && (
-            <div className={`verdict ${v.cls}`}>
-              <strong>{v.label}.</strong> {src.verdict_reason}
-            </div>
-          )}
-          <section className="md" dangerouslySetInnerHTML={{ __html: renderMarkdown(src.summary) }} />
-          {src.facts.length > 0 && (
-            <>
-              <h3>Ключевые факты</h3>
-              <ul className="facts">
-                {src.facts.map((f, i) => (
-                  <li key={i} className={f.importance === "high" ? "hi" : ""}>
-                    {f.text}
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
-          <p className="muted">Карточек для повторения: {src.card_count}</p>
-        </>
-      )}
-
-      <div className="row wrap actions">
-        {src.status === "done" && (
-          <button
-            onClick={() =>
-              run(async () => {
-                const p = await api.exportToObsidian(src.id);
-                onInfo(`Сохранено: ${p}`);
-              })
-            }
-          >
-            {src.note_path ? "Обновить заметку в Obsidian" : "Сохранить в Obsidian"}
-          </button>
-        )}
-        {src.note_path && (
-          <button onClick={() => run(() => openUrl(`obsidian://open?path=${encodeURIComponent(src.note_path)}`))}>
-            Открыть в Obsidian
-          </button>
-        )}
-        {src.status !== "processing" && <button onClick={() => run(() => api.retrySource(src.id))}>Разобрать заново</button>}
-        <button
-          className="danger"
-          onClick={() =>
-            run(async () => {
-              await api.deleteSource(src.id);
-              onDeleted();
-            })
-          }
-        >
-          Удалить
-        </button>
-      </div>
-      {info && <p className="muted">{info}</p>}
-    </article>
   );
 }

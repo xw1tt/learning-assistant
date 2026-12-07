@@ -9,7 +9,17 @@ const RATINGS: { n: 1 | 2 | 3 | 4; label: string; key: string; cls: string }[] =
   { n: 4, label: "Легко", key: "4", cls: "easy" },
 ];
 
-export default function Today({ onGoLibrary }: { onGoLibrary: () => void }) {
+export default function Today({
+  onGoLibrary,
+  topicId,
+  topicName,
+  onClearTopic,
+}: {
+  onGoLibrary: () => void;
+  topicId: number | null;
+  topicName: string | null;
+  onClearTopic: () => void;
+}) {
   const [stats, setStats] = useState<Stats | null>(null);
   const [queue, setQueue] = useState<QueueCard[]>([]);
   const [shown, setShown] = useState(false);
@@ -18,7 +28,7 @@ export default function Today({ onGoLibrary }: { onGoLibrary: () => void }) {
 
   const load = useCallback(async () => {
     try {
-      const [s, q] = await Promise.all([api.stats(), api.reviewQueue()]);
+      const [s, q] = await Promise.all([api.stats(), api.reviewQueue(topicId)]);
       setStats(s);
       setQueue(q.cards);
       setShown(false);
@@ -27,7 +37,7 @@ export default function Today({ onGoLibrary }: { onGoLibrary: () => void }) {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [topicId]);
 
   useEffect(() => {
     load();
@@ -81,6 +91,8 @@ export default function Today({ onGoLibrary }: { onGoLibrary: () => void }) {
           <Stat value={stats.reviews_today} label="повторено сегодня" />
           <Stat value={`${stats.streak_days} 🔥`} label="дней подряд" />
           <Stat value={stats.sources_done} label="материалов разобрано" />
+          <Stat value={stats.topics} label="тем" />
+          <Stat value={stats.known_facts} label="повторов отсеяно" />
           <Stat value={fmtMinutes(stats.saved_minutes)} label="сэкономлено времени" />
           <Stat
             value={stats.retention_30d == null ? "—" : `${Math.round(stats.retention_30d * 100)}%`}
@@ -89,7 +101,20 @@ export default function Today({ onGoLibrary }: { onGoLibrary: () => void }) {
         </div>
       )}
 
-      <h2>Повторение</h2>
+      {stats && stats.inbox > 0 && (
+        <div className="verdict v-skim">
+          Во «Входящих» ждут разбора {stats.inbox} вкладок из браузера.
+        </div>
+      )}
+      <h2>
+        Повторение{topicName ? `: ${topicName}` : ""}
+        {topicId != null && (
+          <button className="link small" onClick={onClearTopic}>
+            {" "}
+            (все темы)
+          </button>
+        )}
+      </h2>
       {!card ? (
         <div className="empty">
           <p>На сегодня всё повторено. 🎉</p>
@@ -103,7 +128,7 @@ export default function Today({ onGoLibrary }: { onGoLibrary: () => void }) {
       ) : (
         <div className="review">
           <div className="review-meta">
-            <span>{card.skill_name ?? "Без навыка"}</span>
+            <span>{card.topic_name ?? card.skill_name ?? "Без темы"}</span>
             <span className="muted">{card.source_title}</span>
             <span className="muted">осталось: {queue.length}</span>
           </div>

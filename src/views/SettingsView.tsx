@@ -31,10 +31,17 @@ export default function SettingsView() {
     try {
       await api.saveSettings(s);
       const r = await api.checkTools();
-      setTools(r.ytdlp.Ok ? `yt-dlp найден, версия ${r.ytdlp.Ok}` : r.ytdlp.Err ?? "ошибка");
+      const line = (name: string, x: { Ok?: string; Err?: string }) => `${x.Ok != null ? "✓" : "✗"} ${name}: ${x.Ok ?? x.Err}`;
+      setTools([line("yt-dlp", r.ytdlp), line("ffmpeg", r.ffmpeg), line("Whisper", r.whisper), line("Мост для браузера", r.bridge)].join("\n"));
     } catch (e) {
       setTools(errText(e));
     }
+  };
+
+  const copyToken = async () => {
+    await navigator.clipboard.writeText(s.bridge_token);
+    setMsg("Токен скопирован");
+    setTimeout(() => setMsg(""), 2000);
   };
 
   const link = (url: string, text: string) => (
@@ -119,12 +126,96 @@ export default function SettingsView() {
           Языки субтитров по приоритету
           <input value={s.sub_langs} onChange={(e) => set("sub_langs", e.target.value)} />
         </label>
+      </section>
+
+      <section className="card">
+        <h3>Браузер: отправка вкладок</h3>
+        <p className="muted">
+          Расширение лежит в папке <code>browser-extension</code> репозитория. Установка в Chrome, Edge или Яндекс Браузере: откройте
+          страницу расширений, включите «Режим разработчика», нажмите «Загрузить распакованное» и выберите эту папку. Затем
+          вставьте в расширение токен ниже.
+        </p>
+        <div className="row">
+          <input readOnly value={s.bridge_token} />
+          <button type="button" onClick={copyToken}>
+            Копировать токен
+          </button>
+        </div>
+        <label className="check">
+          <input type="checkbox" checked={s.auto_process_tabs} onChange={(e) => set("auto_process_tabs", e.target.checked)} />
+          Сразу разбирать присланные вкладки, минуя «Входящие» (тратит запросы к ИИ на каждую вкладку)
+        </label>
+      </section>
+
+      <section className="card">
+        <h3>Локальные видео курсов</h3>
+        <div className="seg">
+          <button type="button" className={s.transcriber === "gemini" ? "on" : ""} onClick={() => set("transcriber", "gemini")}>
+            Расшифровка в Gemini
+          </button>
+          <button type="button" className={s.transcriber === "whisper" ? "on" : ""} onClick={() => set("transcriber", "whisper")}>
+            Локальный Whisper (офлайн)
+          </button>
+        </div>
+        <p className="muted">
+          {s.transcriber === "gemini"
+            ? "Звук сжимается до ~14 МБ в час и отправляется в Gemini. Быстро и не нагружает компьютер."
+            : "Бесплатно и офлайн через whisper.cpp. Модель ggml-small (~500 МБ) — хороший баланс скорости и качества для русского."}
+        </p>
+        <label>
+          Путь к ffmpeg (установка: <code>winget install --id Gyan.FFmpeg -e</code>)
+          <input value={s.ffmpeg_path} onChange={(e) => set("ffmpeg_path", e.target.value)} />
+        </label>
+        {s.transcriber === "whisper" && (
+          <>
+            <label>
+              Путь к whisper-cli ({link("https://github.com/ggml-org/whisper.cpp/releases", "скачать whisper.cpp")})
+              <input value={s.whisper_cli_path} onChange={(e) => set("whisper_cli_path", e.target.value)} />
+            </label>
+            <label>
+              Файл модели ({link("https://huggingface.co/ggerganov/whisper.cpp/tree/main", "скачать ggml-small.bin")})
+              <input value={s.whisper_model_path} onChange={(e) => set("whisper_model_path", e.target.value)} placeholder="C:\\whisper\\ggml-small.bin" />
+            </label>
+          </>
+        )}
+      </section>
+
+      <section className="card">
+        <h3>Темы и «уже знаю»</h3>
+        <label className="check">
+          <input type="checkbox" checked={!s.topic_overview_manual} onChange={(e) => set("topic_overview_manual", !e.target.checked)} />
+          Обновлять общий конспект темы после каждого нового материала
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={!s.embeddings_off} onChange={(e) => set("embeddings_off", !e.target.checked)} />
+          Находить повторы по смыслу (эмбеддинги Gemini или Ollama) и прятать то, что вы уже знаете
+        </label>
+        {!s.embeddings_off && (
+          <label>
+            Строгость поиска повторов: {Math.round(s.dup_threshold * 100)}% похожести
+            <input type="range" min={0.8} max={0.95} step={0.01} value={s.dup_threshold} onChange={(e) => set("dup_threshold", Number(e.target.value))} />
+          </label>
+        )}
+        {s.provider === "ollama" && !s.embeddings_off && (
+          <label>
+            Модель эмбеддингов Ollama (сначала: <code>ollama pull {s.ollama_embed_model}</code>)
+            <input value={s.ollama_embed_model} onChange={(e) => set("ollama_embed_model", e.target.value)} />
+          </label>
+        )}
+        <label>
+          Сколько материалов разбирать одновременно (после изменения перезапустите приложение)
+          <input type="number" min={1} max={6} value={s.max_parallel} onChange={(e) => set("max_parallel", Number(e.target.value))} />
+        </label>
+      </section>
+
+      <section className="card">
+        <h3>Проверка</h3>
         <div className="row">
           <button type="button" onClick={check}>
-            Проверить yt-dlp
+            Проверить инструменты
           </button>
-          <span className="muted">{tools}</span>
         </div>
+        {tools && <pre className="tools">{tools}</pre>}
       </section>
 
       <section className="card">

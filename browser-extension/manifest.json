@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Learning Assistant: вкладки",
+  "version": "0.2.0",
+  "description": "Отправляет открытые вкладки (YouTube, статьи) в приложение Learning Assistant для выжимки.",
+  "permissions": ["tabs", "storage", "contextMenus"],
+  "host_permissions": ["http://127.0.0.1:47821/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Отправить вкладки в Learning Assistant",
+    "default_icon": { "32": "icons/32.png", "128": "icons/128.png" }
+  },
+  "icons": { "32": "icons/32.png", "128": "icons/128.png" },
+  "background": { "service_worker": "background.js", "scripts": ["background.js"] },
+  "commands": {
+    "send-current": {
+      "suggested_key": { "default": "Alt+Shift+L" },
+      "description": "Отправить текущую вкладку"
+    }
+  },
+  "browser_specific_settings": { "gecko": { "id": "learning-assistant@local" } }
+}

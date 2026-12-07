@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<style>
+  :root { color-scheme: light dark; font: 13px system-ui, sans-serif; }
+  body { width: 380px; margin: 0; padding: 12px; }
+  h1 { font-size: 14px; margin: 0 0 8px; }
+  .row { display: flex; gap: 6px; align-items: center; margin: 6px 0; }
+  .list { max-height: 330px; overflow-y: auto; border: 1px solid #8884; border-radius: 6px; }
+  label.tab { display: flex; gap: 6px; padding: 5px 8px; border-bottom: 1px solid #8882; cursor: pointer; }
+  label.tab span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  label.tab.off { opacity: .45; }
+  button { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid #8886; cursor: pointer; }
+  button.primary { background: #3b6fe0; color: #fff; border-color: #3b6fe0; flex: 1; }
+  input[type=text] { flex: 1; font: inherit; padding: 5px; }
+  #status { min-height: 18px; }
+  .err { color: #d64545; } .ok { color: #2f9e66; } .muted { color: #888; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+  <h1>Learning Assistant</h1>
+  <div id="setup" class="hidden">
+    <p class="muted">Вставьте токен из приложения: Настройки → Браузер.</p>
+    <div class="row"><input id="token" type="text" placeholder="токен" /><button id="save">Сохранить</button></div>
+  </div>
+  <div id="main" class="hidden">
+    <div class="row">
+      <label><input id="all" type="checkbox" /> все окна</label>
+      <span class="muted" style="margin-left:auto"><a href="#" id="toggle">выбрать всё / ничего</a></span>
+    </div>
+    <div class="list" id="list"></div>
+    <div class="row"><button class="primary" id="send">Отправить</button><button id="settings" title="Токен">⚙</button></div>
+  </div>
+  <div id="status"></div>
+  <script src="common.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

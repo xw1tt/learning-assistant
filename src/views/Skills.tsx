@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { api, errText, Skill } from "../api";
 
-const empty = { id: null as number | null, name: "", level: "", goal: "" };
+const empty = { id: null as number | null, name: "", level: "", goal: "", feeds: "" };
 
 export default function Skills({ skills, onChange }: { skills: Skill[]; onChange: () => void }) {
   const [form, setForm] = useState(empty);
@@ -48,6 +48,12 @@ export default function Skills({ skills, onChange }: { skills: Skill[]; onChange
           value={form.goal}
           onChange={(e) => setForm({ ...form, goal: e.target.value })}
         />
+        <textarea
+          rows={3}
+          placeholder={"RSS-ленты для вкладки «Новости», по одной в строке (необязательно). Например:\nhttps://habr.com/ru/rss/hub/sql/articles/\nhttps://www.youtube.com/feeds/videos.xml?channel_id=…"}
+          value={form.feeds}
+          onChange={(e) => setForm({ ...form, feeds: e.target.value })}
+        />
         <div className="row">
           <button className="primary" type="submit">
             {form.id ? "Сохранить" : "Добавить навык"}
@@ -70,13 +76,18 @@ export default function Skills({ skills, onChange }: { skills: Skill[]; onChange
                 <span className="muted">Уровень:</span> {s.level}
               </p>
             )}
+            {s.feeds.trim() && (
+              <p>
+                <span className="muted">Лент новостей:</span> {s.feeds.trim().split("\n").length}
+              </p>
+            )}
             {s.goal && (
               <p>
                 <span className="muted">Цель:</span> {s.goal}
               </p>
             )}
             <div className="row">
-              <button onClick={() => setForm({ id: s.id, name: s.name, level: s.level, goal: s.goal })}>Изменить</button>
+              <button onClick={() => setForm({ id: s.id, name: s.name, level: s.level, goal: s.goal, feeds: s.feeds })}>Изменить</button>
               <button className="danger" onClick={() => remove(s.id)}>
                 Удалить
               </button>
