@@ -221,6 +221,7 @@ async fn process_source(app: &AppHandle, id: i64) -> Res<()> {
 
     let mut title = src.title.clone();
     let mut text = content;
+    let mut ytdlp_err = String::new();
     if src.kind == "youtube" && text.is_empty() {
         let info = youtube::fetch(&src.url, &settings.ytdlp_path, &settings.proxy, &settings.sub_langs).await;
         match info {
@@ -237,13 +238,15 @@ async fn process_source(app: &AppHandle, id: i64) -> Res<()> {
             }
             // yt-dlp недоступен: Gemini всё ещё может посмотреть видео сам.
             Err(err) if settings.provider != "gemini" => return Err(err),
-            Err(_) => {}
+            Err(err) => ytdlp_err = err,
         }
         let _ = app.emit("source-updated", id);
     }
 
     let digest = if text.trim().is_empty() && src.kind == "youtube" {
-        llm::digest(&settings, &ctx, llm::Material::YoutubeVideo { url: &src.url }).await?
+        llm::digest(&settings, &ctx, llm::Material::YoutubeVideo { url: &src.url })
+            .await
+            .map_err(|err| if ytdlp_err.is_empty() { err } else { format!("{err}\n\nСубтитры не получены: {ytdlp_err}") })?
     } else {
         llm::digest(&settings, &ctx, llm::Material::Text { title: &title, text: &text }).await?
     };

@@ -108,7 +108,11 @@ impl Settings {
             }
         };
         set(&mut self.provider, "gemini");
-        set(&mut self.gemini_model, "gemini-2.5-flash");
+        // gemini-2.5-flash был прежним значением по умолчанию: Google закрыл его для новых ключей.
+        if self.gemini_model.trim() == "gemini-2.5-flash" {
+            self.gemini_model.clear();
+        }
+        set(&mut self.gemini_model, "gemini-3.5-flash-lite");
         set(&mut self.openrouter_model, "openrouter/free");
         set(&mut self.ollama_url, "http://127.0.0.1:11434");
         set(&mut self.ollama_model, "qwen3:8b");

@@ -66,10 +66,9 @@ export default function SettingsView() {
               Модель
               <input list="gemini-models" value={s.gemini_model} onChange={(e) => set("gemini_model", e.target.value)} />
               <datalist id="gemini-models">
-                <option value="gemini-2.5-flash" />
-                <option value="gemini-2.5-flash-lite" />
-                <option value="gemini-3-flash-preview" />
+                <option value="gemini-3.5-flash-lite" />
                 <option value="gemini-3.5-flash" />
+                <option value="gemini-3.1-flash-lite" />
               </datalist>
             </label>
             <p className="muted">Gemini умеет смотреть YouTube-видео без субтитров. Из России доступен только через прокси.</p>

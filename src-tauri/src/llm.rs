@@ -161,13 +161,70 @@ async fn complete(http: &reqwest::Client, s: &Settings, system: &str, prompt: &s
 }
 
 async fn gemini(http: &reqwest::Client, s: &Settings, system: &str, parts: Vec<Value>, json_mode: bool) -> Result<String, String> {
+    match gemini_once(http, s, s.gemini_model.trim(), system, parts.clone(), json_mode).await {
+        // Google снимает старые модели и в тексте ошибки называет замену: пробуем её один раз.
+        Err(err) if err.starts_with("Gemini 404") => match suggested_model(&err) {
+            Some(m) if m != s.gemini_model.trim() => gemini_once(http, s, &m, system, parts, json_mode)
+                .await
+                .map_err(|e2| format!("{err}\nПопытка с {m}: {e2}")),
+            _ => Err(err),
+        },
+        other => other,
+    }
+}
+
+/// Достаёт имя модели из фразы вида «use models/gemini-3.5-flash-lite for ...».
+fn suggested_model(err: &str) -> Option<String> {
+    let i = err.find("models/")?;
+    let rest = &err[i + "models/".len()..];
+    // первое упоминание — это снятая модель, ищем следующее
+    let j = rest.find("models/")?;
+    let name: String = rest[j + "models/".len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.' || *c == '_')
+        .collect();
+    let name = name.trim_end_matches('.').to_string();
+    (!name.is_empty()).then_some(name)
+}
+
+async fn gemini_once(
+    http: &reqwest::Client,
+    s: &Settings,
+    model: &str,
+    system: &str,
+    parts: Vec<Value>,
+    json_mode: bool,
+) -> Result<String, String> {
     if s.gemini_api_key.trim().is_empty() {
         return Err("Не указан ключ Gemini API (Настройки).".into());
     }
-    let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{}:generateContent",
-        s.gemini_model.trim()
-    );
+    // Перегрузка (429/500/503) у Google обычно проходит за секунды: повторяем с паузой.
+    let delays = [3u64, 8, 20];
+    let mut attempt = 0;
+    loop {
+        match gemini_request(http, s, model, system, &parts, json_mode).await {
+            Err(err) if attempt < delays.len() && is_transient(&err) => {
+                tokio::time::sleep(Duration::from_secs(delays[attempt])).await;
+                attempt += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+fn is_transient(err: &str) -> bool {
+    ["429", "500", "502", "503", "504", "превышено время"].iter().any(|c| err.contains(c))
+}
+
+async fn gemini_request(
+    http: &reqwest::Client,
+    s: &Settings,
+    model: &str,
+    system: &str,
+    parts: &[Value],
+    json_mode: bool,
+) -> Result<String, String> {
+    let url = format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent");
     let mut cfg = json!({"temperature": 0.3});
     if json_mode {
         cfg["responseMimeType"] = json!("application/json");
@@ -303,6 +360,13 @@ pub fn parse_digest(raw: &str) -> Result<Digest, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_suggested_model() {
+        let err = "Gemini 404 Not Found: This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.5-flash-lite for the latest features.";
+        assert_eq!(suggested_model(err).as_deref(), Some("gemini-3.5-flash-lite"));
+        assert_eq!(suggested_model("Gemini 404: models/x gone"), None);
+    }
 
     #[test]
     fn parses_fenced_json() {
