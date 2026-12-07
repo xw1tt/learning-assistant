@@ -14,7 +14,7 @@
 
 1. **Установите приложение.** Либо скачайте установщик из Releases (см. «Сборка установщиков» ниже), либо соберите из исходников.
 2. **Установите yt-dlp** для субтитров YouTube:
-   - Windows: `winget install yt-dlp` (или скачайте `yt-dlp.exe` и укажите путь в настройках);
+   - Windows: `winget install --id yt-dlp.yt-dlp -e`, затем перезапустите терминал (или скачайте `yt-dlp.exe` и укажите путь в настройках);
    - macOS: `brew install yt-dlp`;
    - Linux: `pipx install yt-dlp`.
 
