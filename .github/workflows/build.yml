@@ -1,0 +1,62 @@
+name: Build installers
+
+# Запуск вручную: вкладка Actions → Build installers → Run workflow.
+# Готовые установщики появятся в черновике релиза (Releases).
+on:
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Платформы: windows, macos, linux или all"
+        default: "windows"
+        required: true
+
+jobs:
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.set.outputs.include }}
+    steps:
+      - id: set
+        run: |
+          case "${{ github.event.inputs.platforms }}" in
+            windows) echo 'include=[{"os":"windows-latest","args":""}]' >> "$GITHUB_OUTPUT" ;;
+            macos)   echo 'include=[{"os":"macos-latest","args":"--target universal-apple-darwin"}]' >> "$GITHUB_OUTPUT" ;;
+            linux)   echo 'include=[{"os":"ubuntu-22.04","args":""}]' >> "$GITHUB_OUTPUT" ;;
+            *)       echo 'include=[{"os":"windows-latest","args":""},{"os":"macos-latest","args":"--target universal-apple-darwin"},{"os":"ubuntu-22.04","args":""}]' >> "$GITHUB_OUTPUT" ;;
+          esac
+
+  build:
+    needs: matrix
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.matrix.outputs.include) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ contains(matrix.os, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - name: Linux dependencies
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: v__VERSION__
+          releaseName: "Learning Assistant v__VERSION__"
+          releaseDraft: true
+          args: ${{ matrix.args }}
