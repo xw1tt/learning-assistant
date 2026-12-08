@@ -191,9 +191,26 @@ fn get_topic(state: State<AppState>, id: i64) -> Res<Option<TopicDetail>> {
 }
 
 #[tauri::command]
-fn create_topic(state: State<AppState>, name: String, skill_id: Option<i64>) -> Res<i64> {
-    let conn = state.db.lock().map_err(e)?;
-    db::find_or_create_topic(&conn, skill_id, &name, &now()).map_err(e)?.ok_or_else(|| "Введите название темы".into())
+fn create_topic(app: AppHandle, name: String, skill_id: Option<i64>, parent_id: Option<i64>) -> Res<i64> {
+    let id = with_db(&app, |c| db::create_folder(c, parent_id, skill_id, &name, &now()))?
+        .ok_or_else(|| "Введите название папки".to_string())?;
+    let _ = app.emit("topic-updated", id);
+    Ok(id)
+}
+
+fn has_vault(app: &AppHandle) -> bool {
+    with_db(app, db::load_settings).map(|s| !s.obsidian_vault.trim().is_empty()).unwrap_or(false)
+}
+
+/// После переименования или переноса папки переписывает заметки всего поддерева в Obsidian.
+fn reexport_subtree(app: &AppHandle, id: i64) {
+    if !has_vault(app) {
+        return;
+    }
+    let ids = with_db(app, |c| db::topic_subtree(c, id)).unwrap_or_default();
+    for t in ids {
+        let _ = export_topic_all(app, t);
+    }
 }
 
 #[tauri::command]
@@ -203,45 +220,85 @@ fn rename_topic(app: AppHandle, id: i64, name: String, skill_id: Option<i64>) ->
         return Err("Введите название темы".into());
     }
     with_db(&app, |c| c.execute("UPDATE topics SET name = ?1, skill_id = ?2 WHERE id = ?3", params![name, skill_id, id]))?;
-    let has_vault = with_db(&app, db::load_settings).map(|s| !s.obsidian_vault.trim().is_empty()).unwrap_or(false);
-    if has_vault {
-        let _ = export_topic_all(&app, id);
-    }
+    let _ = app.emit("topic-updated", id);
+    reexport_subtree(&app, id);
     Ok(())
 }
 
-/// Сливает тему `from` в `into`: все материалы переезжают, общий конспект пересобирается.
+/// Переименование папки без смены навыка.
+#[tauri::command]
+fn rename_folder(app: AppHandle, id: i64, name: String) -> Res<()> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("Введите название папки".into());
+    }
+    with_db(&app, |c| c.execute("UPDATE topics SET name = ?1 WHERE id = ?2", params![name, id]))?;
+    let _ = app.emit("topic-updated", id);
+    reexport_subtree(&app, id);
+    Ok(())
+}
+
+/// Перенос папки в другую папку (`parent_id = None` — на верхний уровень).
+#[tauri::command]
+fn move_topic(app: AppHandle, id: i64, parent_id: Option<i64>) -> Res<()> {
+    if Some(id) == parent_id {
+        return Ok(());
+    }
+    with_db(&app, |c| Ok(db::move_topic(c, id, parent_id)))??;
+    let _ = app.emit("topic-updated", id);
+    reexport_subtree(&app, id);
+    Ok(())
+}
+
+/// Сливает тему `from` в `into`: все материалы и подпапки переезжают, общий конспект пересобирается.
 #[tauri::command]
 fn merge_topics(app: AppHandle, from: i64, into: i64) -> Res<()> {
     if from == into {
         return Ok(());
     }
+    let inside = with_db(&app, |c| db::topic_subtree(c, from))?;
+    if inside.contains(&into) {
+        return Err("Нельзя объединить папку с её собственной подпапкой".into());
+    }
     let old_note: String = with_db(&app, |c| {
         let note: String = c.query_row("SELECT note_path FROM topics WHERE id = ?1", params![from], |r| r.get(0))?;
         c.execute("UPDATE sources SET topic_id = ?1 WHERE topic_id = ?2", params![into, from])?;
+        c.execute("UPDATE topics SET parent_id = ?1 WHERE parent_id = ?2", params![into, from])?;
         c.execute("DELETE FROM topics WHERE id = ?1", params![from])?;
         Ok(note)
     })?;
     remove_note(&app, &old_note);
-    let has_vault = with_db(&app, db::load_settings).map(|s| !s.obsidian_vault.trim().is_empty()).unwrap_or(false);
-    if has_vault {
-        let ids: Vec<i64> = with_db(&app, |c| Ok(db::list_sources(c, Some(into))?.into_iter().map(|x| x.id).collect()))?;
-        for sid in ids {
-            let _ = export_source(&app, sid);
-        }
-    }
+    reexport_subtree(&app, into);
+    let _ = app.emit("topic-updated", into);
+    let _ = app.emit("source-updated", -1);
     schedule_overview(app, into, true);
     Ok(())
 }
 
+/// Удаляет папку. Материалы и подпапки не удаляются, а поднимаются на уровень выше.
 #[tauri::command]
 fn delete_topic(app: AppHandle, id: i64) -> Res<()> {
-    let note: String = with_db(&app, |c| {
-        let note: String = c.query_row("SELECT note_path FROM topics WHERE id = ?1", params![id], |r| r.get(0))?;
-        c.execute("DELETE FROM topics WHERE id = ?1", params![id])?;
-        Ok(note)
+    let (note, parent, moved): (String, Option<i64>, Vec<i64>) = with_db(&app, |c| {
+        let (note, parent): (String, Option<i64>) =
+            c.query_row("SELECT note_path, parent_id FROM topics WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut st = c.prepare("SELECT id FROM sources WHERE topic_id = ?1")?;
+        let moved = st.query_map(params![id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<i64>>>()?;
+        db::delete_folder(c, id)?;
+        Ok((note, parent, moved))
     })?;
     remove_note(&app, &note);
+    if let Some(p) = parent {
+        reexport_subtree(&app, p);
+        if !moved.is_empty() {
+            schedule_overview(app.clone(), p, false);
+        }
+    } else if has_vault(&app) {
+        for sid in &moved {
+            let _ = export_source(&app, *sid);
+        }
+    }
+    let _ = app.emit("topic-updated", id);
+    let _ = app.emit("source-updated", -1);
     Ok(())
 }
 
@@ -425,7 +482,7 @@ fn insert_source(
 }
 
 /// Добавляет ссылку: YouTube или статью. Уже разобранная ссылка не дублируется.
-pub(crate) fn add_url_internal(app: &AppHandle, url: &str, title: &str, skill_id: Option<i64>) -> Res<i64> {
+pub(crate) fn add_url_internal(app: &AppHandle, url: &str, title: &str, skill_id: Option<i64>, topic_id: Option<i64>) -> Res<i64> {
     let url = bridge::normalize_url(url);
     if !url.starts_with("http") {
         return Err("Нужна ссылка, начинающаяся с http".into());
@@ -435,17 +492,17 @@ pub(crate) fn add_url_internal(app: &AppHandle, url: &str, title: &str, skill_id
     }
     let kind = if is_youtube(&url) { "youtube" } else { "article" };
     let shown = if title.trim().is_empty() { url.as_str() } else { title.trim() };
-    let id = insert_source(app, kind, &url, shown, skill_id, None, "", "")?;
+    let id = insert_source(app, kind, &url, shown, skill_id, topic_id, "", "")?;
     spawn_processing(app.clone(), id);
     Ok(id)
 }
 
 #[tauri::command]
-fn add_url(app: AppHandle, url: String, skill_id: Option<i64>) -> Res<Vec<i64>> {
+fn add_url(app: AppHandle, url: String, skill_id: Option<i64>, topic_id: Option<i64>) -> Res<Vec<i64>> {
     // Можно вставить сразу несколько ссылок через пробел или с новой строки.
     let mut ids = Vec::new();
     for line in url.split_whitespace().filter(|l| l.starts_with("http")) {
-        ids.push(add_url_internal(&app, line, "", skill_id)?);
+        ids.push(add_url_internal(&app, line, "", skill_id, topic_id)?);
     }
     if ids.is_empty() {
         return Err("Вставьте ссылку на видео или статью".into());
@@ -454,12 +511,12 @@ fn add_url(app: AppHandle, url: String, skill_id: Option<i64>) -> Res<Vec<i64>> 
 }
 
 #[tauri::command]
-fn add_text(app: AppHandle, title: String, text: String, url: String, skill_id: Option<i64>) -> Res<i64> {
+fn add_text(app: AppHandle, title: String, text: String, url: String, skill_id: Option<i64>, topic_id: Option<i64>) -> Res<i64> {
     if text.trim().chars().count() < 50 {
         return Err("Текст слишком короткий".into());
     }
     let title = if title.trim().is_empty() { "Заметка".to_string() } else { title.trim().to_string() };
-    let id = insert_source(&app, "text", url.trim(), &title, skill_id, None, "", &text)?;
+    let id = insert_source(&app, "text", url.trim(), &title, skill_id, topic_id, "", &text)?;
     spawn_processing(app, id);
     Ok(id)
 }
@@ -477,13 +534,13 @@ fn file_kind(path: &Path) -> Option<&'static str> {
 
 /// Книги (PDF, EPUB, TXT) и локальные видео/аудио.
 #[tauri::command]
-fn add_files(app: AppHandle, paths: Vec<String>, skill_id: Option<i64>) -> Res<Vec<i64>> {
+fn add_files(app: AppHandle, paths: Vec<String>, skill_id: Option<i64>, topic_id: Option<i64>) -> Res<Vec<i64>> {
     let mut ids = Vec::new();
     for p in paths {
         let path = PathBuf::from(&p);
         let Some(kind) = file_kind(&path) else { continue };
         let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Файл").to_string();
-        let id = insert_source(&app, kind, "", &title, skill_id, None, &p, "")?;
+        let id = insert_source(&app, kind, "", &title, skill_id, topic_id, &p, "")?;
         spawn_processing(app.clone(), id);
         ids.push(id);
     }
@@ -495,14 +552,19 @@ fn add_files(app: AppHandle, paths: Vec<String>, skill_id: Option<i64>) -> Res<V
 
 /// Папка курса: все видео внутри становятся материалами одной темы с названием папки.
 #[tauri::command]
-fn add_course_folder(app: AppHandle, path: String, skill_id: Option<i64>) -> Res<Vec<i64>> {
+fn add_course_folder(app: AppHandle, path: String, skill_id: Option<i64>, topic_id: Option<i64>) -> Res<Vec<i64>> {
     let dir = PathBuf::from(&path);
     let videos = media::list_videos(&dir);
     if videos.is_empty() {
         return Err("В папке нет видео".into());
     }
     let course = dir.file_name().and_then(|s| s.to_str()).unwrap_or("Курс").to_string();
-    let topic = with_db(&app, |c| db::find_or_create_topic(c, skill_id, &course, &now()))?;
+    let topic = with_db(&app, |c| match topic_id {
+        // Курс внутри открытой папки становится её подпапкой.
+        Some(parent) => db::create_folder(c, Some(parent), skill_id, &course, &now()),
+        None => db::find_or_create_topic(c, skill_id, &course, &now()),
+    })?;
+    let _ = app.emit("topic-updated", topic.unwrap_or(-1));
     let mut ids = Vec::new();
     for v in videos {
         let p = v.to_string_lossy().to_string();
@@ -544,21 +606,47 @@ fn retry_failed(app: AppHandle) -> Res<usize> {
 /// Переносит материал в другую тему (или создаёт новую по имени).
 #[tauri::command]
 fn set_source_topic(app: AppHandle, id: i64, topic_id: Option<i64>, new_topic: Option<String>) -> Res<()> {
-    let (old, new) = with_db(&app, |c| {
-        let (old, skill): (Option<i64>, Option<i64>) =
-            c.query_row("SELECT topic_id, skill_id FROM sources WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let new = match new_topic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(name) => db::find_or_create_topic(c, skill, name, &now())?,
-            None => topic_id,
-        };
-        c.execute("UPDATE sources SET topic_id = ?1 WHERE id = ?2", params![new, id])?;
-        Ok((old, new))
+    let target = match new_topic.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => with_db(&app, |c| {
+            let skill: Option<i64> = c.query_row("SELECT skill_id FROM sources WHERE id = ?1", params![id], |r| r.get(0))?;
+            db::create_folder(c, None, skill, name, &now())
+        })?,
+        None => topic_id,
+    };
+    move_sources(app, vec![id], target)
+}
+
+/// Переносит материалы в папку темы (`topic_id = None` — «Без темы»).
+#[tauri::command]
+fn move_sources(app: AppHandle, ids: Vec<i64>, topic_id: Option<i64>) -> Res<()> {
+    let mut touched: Vec<i64> = Vec::new();
+    with_db(&app, |c| {
+        let tx = c.unchecked_transaction()?;
+        for id in &ids {
+            let old: Option<i64> = tx.query_row("SELECT topic_id FROM sources WHERE id = ?1", params![id], |r| r.get(0))?;
+            if old == topic_id {
+                continue;
+            }
+            tx.execute("UPDATE sources SET topic_id = ?1 WHERE id = ?2", params![topic_id, id])?;
+            touched.extend(old);
+        }
+        tx.commit()
     })?;
-    let has_vault = with_db(&app, db::load_settings).map(|s| !s.obsidian_vault.trim().is_empty()).unwrap_or(false);
-    if has_vault {
-        let _ = export_source(&app, id);
+    touched.extend(topic_id);
+    touched.sort_unstable();
+    touched.dedup();
+    for id in &ids {
+        let _ = app.emit("source-updated", *id);
     }
-    for t in [old, new].into_iter().flatten() {
+    for t in &touched {
+        let _ = app.emit("topic-updated", *t);
+    }
+    if has_vault(&app) {
+        for id in &ids {
+            let _ = export_source(&app, *id);
+        }
+    }
+    for t in touched {
         schedule_overview(app.clone(), t, false);
     }
     Ok(())
@@ -759,6 +847,7 @@ async fn process_source(app: &AppHandle, id: i64) -> Res<Option<i64>> {
         let tx = c.unchecked_transaction()?;
         let topic_id = match src.topic_id {
             Some(t) => Some(t),
+            None if settings.manual_topics => None,
             None => db::find_or_create_topic(&tx, src.skill_id, &digest.topic, &stamp)?,
         };
 
@@ -882,7 +971,7 @@ pub(crate) fn receive_tabs(app: &AppHandle, tabs: Vec<(String, String)>) -> (usi
         let url = bridge::normalize_url(&url);
         if auto {
             let known = with_db(app, |c| db::source_by_url(c, &url)).ok().flatten().is_some();
-            if !known && add_url_internal(app, &url, &title, None).is_ok() {
+            if !known && add_url_internal(app, &url, &title, None, None).is_ok() {
                 added += 1;
             } else {
                 skipped += 1;
@@ -914,7 +1003,7 @@ fn process_inbox(app: AppHandle, ids: Vec<i64>, skill_id: Option<i64>) -> Res<us
             }
         })?;
         if let Some((url, title)) = item {
-            add_url_internal(&app, &url, &title, skill_id)?;
+            add_url_internal(&app, &url, &title, skill_id, None)?;
             with_db(&app, |c| c.execute("UPDATE inbox SET status = 'done' WHERE id = ?1", params![id]))?;
             n += 1;
         }
@@ -970,7 +1059,7 @@ fn news_action(app: AppHandle, id: i64, action: String) -> Res<()> {
         c.query_row("SELECT url, title, skill_id FROM news WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
     })?;
     if action == "add" {
-        add_url_internal(&app, &url, &title, skill)?;
+        add_url_internal(&app, &url, &title, skill, None)?;
         with_db(&app, |c| c.execute("UPDATE news SET status = 'added' WHERE id = ?1", params![id]))?;
     } else {
         with_db(&app, |c| c.execute("UPDATE news SET status = 'hidden' WHERE id = ?1", params![id]))?;
@@ -1217,6 +1306,9 @@ pub fn run() {
             retry_source,
             retry_failed,
             set_source_topic,
+            move_sources,
+            move_topic,
+            rename_folder,
             export_to_obsidian,
             list_inbox,
             process_inbox,

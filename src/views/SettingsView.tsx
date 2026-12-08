@@ -183,6 +183,10 @@ export default function SettingsView() {
       <section className="card">
         <h3>Темы и «уже знаю»</h3>
         <label className="check">
+          <input type="checkbox" checked={!s.manual_topics} onChange={(e) => set("manual_topics", !e.target.checked)} />
+          ИИ сам раскладывает новые материалы по темам (иначе они попадают в открытую папку или в «Без темы»)
+        </label>
+        <label className="check">
           <input type="checkbox" checked={!s.topic_overview_manual} onChange={(e) => set("topic_overview_manual", !e.target.checked)} />
           Обновлять общий конспект темы после каждого нового материала
         </label>

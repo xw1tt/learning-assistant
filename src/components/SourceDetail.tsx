@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl, openPath } from "@tauri-apps/plugin-opener";
 import { api, errText, fmtMinutes, KIND_ICON, Source, Topic, VERDICT } from "../api";
 import { renderMarkdown } from "../markdown";
+import { FolderOptions } from "../folders";
 
 const CHAPTER: Record<string, string> = { read: "читать", skim: "просмотреть", skip: "пропустить" };
 
@@ -59,7 +60,7 @@ export default function SourceDetail({
       await load();
     });
 
-  const skillTopics = topics.filter((t) => t.skill_id === src.skill_id || t.id === src.topic_id);
+  const known_topic = src.topic_id == null || topics.some((t) => t.id === src.topic_id);
 
   return (
     <article>
@@ -90,11 +91,8 @@ export default function SourceDetail({
         {newTopic === null ? (
           <select value={src.topic_id ?? ""} onChange={(e) => moveTo(e.target.value)}>
             <option value="">— без темы —</option>
-            {skillTopics.map((t) => (
-              <option key={t.id} value={t.id}>
-                {t.name}
-              </option>
-            ))}
+            <FolderOptions topics={topics} />
+            {!known_topic && <option value={src.topic_id!}>{src.topic_path.join(" / ") || src.topic_name}</option>}
             <option value="__new">+ Новая тема…</option>
           </select>
         ) : (

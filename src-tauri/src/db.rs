@@ -147,6 +147,16 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
         tx.execute_batch("PRAGMA user_version = 2")?;
         tx.commit()?;
     }
+    if version < 3 {
+        // Версия 3: вложенные папки тем.
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE topics ADD COLUMN parent_id INTEGER REFERENCES topics(id) ON DELETE SET NULL;
+             CREATE INDEX idx_topics_parent ON topics(parent_id);
+             PRAGMA user_version = 3;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -179,6 +189,8 @@ pub struct Settings {
     pub max_parallel: i64,
     /// Обновлять общий конспект темы вручную, а не после каждого нового материала
     pub topic_overview_manual: bool,
+    /// Не раскладывать новые материалы по темам автоматически
+    pub manual_topics: bool,
     /// Отключить поиск повторов по эмбеддингам
     pub embeddings_off: bool,
     /// Порог похожести для «уже знаю» (0.80–0.97)
@@ -319,6 +331,9 @@ pub fn get_skill(conn: &Connection, id: i64) -> rusqlite::Result<Option<Skill>> 
 #[derive(Debug, Clone, Serialize)]
 pub struct Topic {
     pub id: i64,
+    pub parent_id: Option<i64>,
+    /// Имена от корня до самой темы: ["Алгоритмы", "Графы"]
+    pub path: Vec<String>,
     pub skill_id: Option<i64>,
     pub skill_name: Option<String>,
     pub name: String,
@@ -338,12 +353,15 @@ const TOPIC_SELECT: &str = "SELECT t.id, t.skill_id, k.name, t.name, t.overview,
         (SELECT COUNT(*) FROM facts f JOIN sources s ON s.id = f.source_id WHERE s.topic_id = t.id AND f.dup_of IS NULL),
         (SELECT COUNT(*) FROM cards c JOIN sources s ON s.id = c.source_id WHERE s.topic_id = t.id),
         (SELECT COALESCE(SUM(duration_sec), 0) / 60 FROM sources s WHERE s.topic_id = t.id),
-        COALESCE((SELECT MAX(created_at) FROM sources s WHERE s.topic_id = t.id), t.created_at)
+        COALESCE((SELECT MAX(created_at) FROM sources s WHERE s.topic_id = t.id), t.created_at),
+        t.parent_id
      FROM topics t LEFT JOIN skills k ON k.id = t.skill_id";
 
 fn map_topic(r: &rusqlite::Row) -> rusqlite::Result<Topic> {
     Ok(Topic {
         id: r.get(0)?,
+        parent_id: r.get(13)?,
+        path: vec![],
         skill_id: r.get(1)?,
         skill_name: r.get(2)?,
         name: r.get(3)?,
@@ -361,29 +379,79 @@ fn map_topic(r: &rusqlite::Row) -> rusqlite::Result<Topic> {
 
 pub fn list_topics(conn: &Connection) -> rusqlite::Result<Vec<Topic>> {
     let mut st = conn.prepare(&format!("{TOPIC_SELECT} ORDER BY 13 DESC"))?;
-    let rows = st.query_map([], map_topic)?;
-    rows.collect()
+    let mut list: Vec<Topic> = st.query_map([], map_topic)?.collect::<rusqlite::Result<_>>()?;
+    let parents = topic_parents(conn)?;
+    for t in &mut list {
+        t.path = path_of(&parents, t.id);
+    }
+    Ok(list)
 }
 
 pub fn get_topic(conn: &Connection, id: i64) -> rusqlite::Result<Option<Topic>> {
-    conn.query_row(&format!("{TOPIC_SELECT} WHERE t.id = ?1"), params![id], map_topic)
-        .optional()
+    let t = conn.query_row(&format!("{TOPIC_SELECT} WHERE t.id = ?1"), params![id], map_topic).optional()?;
+    match t {
+        Some(mut t) => {
+            t.path = path_of(&topic_parents(conn)?, t.id);
+            Ok(Some(t))
+        }
+        None => Ok(None),
+    }
 }
 
-/// Названия тем навыка (или всех тем без навыка) для подсказки ИИ.
+type Parents = std::collections::HashMap<i64, (Option<i64>, String)>;
+
+fn topic_parents(conn: &Connection) -> rusqlite::Result<Parents> {
+    let mut st = conn.prepare("SELECT id, parent_id, name FROM topics")?;
+    let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?))))?;
+    rows.collect()
+}
+
+fn path_of(parents: &Parents, id: i64) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = Some(id);
+    while let Some(c) = cur {
+        let Some((p, name)) = parents.get(&c) else { break };
+        out.push(name.clone());
+        cur = *p;
+        if out.len() > 32 {
+            break; // защита от цикла
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// Путь папки темы (для Obsidian).
+pub fn topic_path(conn: &Connection, id: Option<i64>) -> rusqlite::Result<Vec<String>> {
+    match id {
+        Some(id) => Ok(path_of(&topic_parents(conn)?, id)),
+        None => Ok(vec![]),
+    }
+}
+
+/// Тема и все вложенные в неё папки.
+pub fn topic_subtree(conn: &Connection, id: i64) -> rusqlite::Result<Vec<i64>> {
+    let mut st = conn.prepare(
+        "WITH RECURSIVE sub(id) AS (SELECT ?1 UNION SELECT t.id FROM topics t JOIN sub ON t.parent_id = sub.id) SELECT id FROM sub",
+    )?;
+    let rows = st.query_map(params![id], |r| r.get(0))?;
+    rows.collect()
+}
+
+/// Названия тем для подсказки ИИ: сначала темы этого навыка, затем остальные.
 pub fn topic_names(conn: &Connection, skill_id: Option<i64>) -> rusqlite::Result<Vec<String>> {
-    let mut st = conn.prepare("SELECT name FROM topics WHERE skill_id IS ?1 ORDER BY name")?;
+    let mut st = conn.prepare("SELECT DISTINCT name FROM topics ORDER BY skill_id IS ?1 DESC, name LIMIT 300")?;
     let rows = st.query_map(params![skill_id], |r| r.get(0))?;
     rows.collect()
 }
 
-/// Находит тему по имени без учёта регистра или создаёт новую.
+/// Находит тему по имени без учёта регистра (сначала у того же навыка, потом у любого) или создаёт новую.
 pub fn find_or_create_topic(conn: &Connection, skill_id: Option<i64>, name: &str, now: &str) -> rusqlite::Result<Option<i64>> {
     let name = name.trim();
     if name.is_empty() {
         return Ok(None);
     }
-    let mut st = conn.prepare("SELECT id, name FROM topics WHERE skill_id IS ?1")?;
+    let mut st = conn.prepare("SELECT id, name FROM topics ORDER BY skill_id IS ?1 DESC, id")?;
     let existing: Vec<(i64, String)> = st
         .query_map(params![skill_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -396,6 +464,54 @@ pub fn find_or_create_topic(conn: &Connection, skill_id: Option<i64>, name: &str
         params![skill_id, name, now],
     )?;
     Ok(Some(conn.last_insert_rowid()))
+}
+
+/// Создаёт папку внутри `parent` (или открывает существующую с тем же именем там же).
+/// Навык по умолчанию наследуется от родителя.
+pub fn create_folder(conn: &Connection, parent: Option<i64>, skill_id: Option<i64>, name: &str, now: &str) -> rusqlite::Result<Option<i64>> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let mut st = conn.prepare("SELECT id, name FROM topics WHERE parent_id IS ?1")?;
+    let existing: Vec<(i64, String)> = st
+        .query_map(params![parent], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let key = name.to_lowercase();
+    if let Some((id, _)) = existing.iter().find(|(_, n)| n.to_lowercase() == key) {
+        return Ok(Some(*id));
+    }
+    let skill = match (skill_id, parent) {
+        (Some(s), _) => Some(s),
+        (None, Some(p)) => conn.query_row("SELECT skill_id FROM topics WHERE id = ?1", params![p], |r| r.get(0)).optional()?.flatten(),
+        _ => None,
+    };
+    conn.execute(
+        "INSERT INTO topics(skill_id, parent_id, name, created_at) VALUES(?1, ?2, ?3, ?4)",
+        params![skill, parent, name, now],
+    )?;
+    Ok(Some(conn.last_insert_rowid()))
+}
+
+/// Переносит папку в другую. Нельзя положить папку саму в себя или в свою подпапку.
+pub fn move_topic(conn: &Connection, id: i64, parent: Option<i64>) -> Result<(), String> {
+    if let Some(p) = parent {
+        let sub = topic_subtree(conn, id).map_err(|e| e.to_string())?;
+        if sub.contains(&p) {
+            return Err("Нельзя переместить папку внутрь самой себя".into());
+        }
+    }
+    conn.execute("UPDATE topics SET parent_id = ?1 WHERE id = ?2", params![parent, id]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Удаляет папку как в проводнике, но бережно: материалы и подпапки поднимаются на уровень выше.
+pub fn delete_folder(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    let parent: Option<i64> = conn.query_row("SELECT parent_id FROM topics WHERE id = ?1", params![id], |r| r.get(0))?;
+    conn.execute("UPDATE sources SET topic_id = ?1 WHERE topic_id = ?2", params![parent, id])?;
+    conn.execute("UPDATE topics SET parent_id = ?1 WHERE parent_id = ?2", params![parent, id])?;
+    conn.execute("DELETE FROM topics WHERE id = ?1", params![id])?;
+    Ok(())
 }
 
 // ---------- sources ----------
@@ -456,6 +572,8 @@ pub struct Source {
     pub note_path: String,
     pub file_path: String,
     pub card_count: i64,
+    /// Путь папки темы от корня
+    pub topic_path: Vec<String>,
 }
 
 const LIST_SELECT: &str = "SELECT s.id, s.skill_id, k.name, s.topic_id, t.name, s.kind, s.url, s.title, s.duration_sec,
@@ -539,6 +657,7 @@ pub fn get_source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>
                     note_path: r.get(18)?,
                     file_path: r.get(19)?,
                     card_count: r.get(20)?,
+                    topic_path: vec![],
                 })
             },
         )
@@ -546,6 +665,7 @@ pub fn get_source(conn: &Connection, id: i64) -> rusqlite::Result<Option<Source>
     match row {
         Some(mut s) => {
             s.facts = source_facts(conn, id)?;
+            s.topic_path = topic_path(conn, s.item.topic_id)?;
             Ok(Some(s))
         }
         None => Ok(None),
@@ -796,6 +916,29 @@ mod tests {
         assert_eq!(new_cards_reviewed_since(&conn, &ts(now - chrono::Duration::hours(1))).unwrap(), 1);
         let later = next.due + chrono::Duration::seconds(1);
         assert_eq!(due_cards(&conn, &ts(later), 0, 10, None).unwrap().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nested_folders_move_and_delete() {
+        let dir = temp_dir("folders");
+        let c = open(&dir.join("f.db")).unwrap();
+        let algo = create_folder(&c, None, None, "Алгоритмы", "t").unwrap().unwrap();
+        let graphs = create_folder(&c, Some(algo), None, "Графы", "t").unwrap().unwrap();
+        let bfs = create_folder(&c, Some(graphs), None, "BFS", "t").unwrap().unwrap();
+        assert_eq!(create_folder(&c, Some(algo), None, "графы", "t").unwrap(), Some(graphs));
+        assert_eq!(get_topic(&c, bfs).unwrap().unwrap().path, vec!["Алгоритмы", "Графы", "BFS"]);
+        // Нельзя положить папку в собственную подпапку.
+        assert!(move_topic(&c, algo, Some(bfs)).is_err());
+        move_topic(&c, bfs, None).unwrap();
+        assert_eq!(get_topic(&c, bfs).unwrap().unwrap().path, vec!["BFS"]);
+        c.execute("INSERT INTO sources(kind, status, topic_id, created_at) VALUES('text', 'done', ?1, 'x')", params![graphs]).unwrap();
+        move_topic(&c, bfs, Some(graphs)).unwrap();
+        delete_folder(&c, graphs).unwrap();
+        let topic: Option<i64> = c.query_row("SELECT topic_id FROM sources", [], |r| r.get(0)).unwrap();
+        assert_eq!(topic, Some(algo));
+        assert_eq!(get_topic(&c, bfs).unwrap().unwrap().parent_id, Some(algo));
+        assert_eq!(get_source(&c, 1).unwrap().unwrap().topic_path, vec!["Алгоритмы"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

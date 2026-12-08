@@ -21,6 +21,7 @@ export interface Settings {
   new_cards_per_day: number;
   max_parallel: number;
   topic_overview_manual: boolean;
+  manual_topics: boolean;
   embeddings_off: boolean;
   dup_threshold: number;
   auto_process_tabs: boolean;
@@ -42,6 +43,9 @@ export interface Skill {
 
 export interface Topic {
   id: number;
+  parent_id: number | null;
+  /** Имена папок от корня до этой темы */
+  path: string[];
   skill_id: number | null;
   skill_name: string | null;
   name: string;
@@ -98,6 +102,7 @@ export interface Source extends SourceItem {
   note_path: string;
   file_path: string;
   card_count: number;
+  topic_path: string[];
 }
 
 export interface TopicDetail {
@@ -170,7 +175,11 @@ export const api = {
 
   listTopics: () => invoke<Topic[]>("list_topics"),
   getTopic: (id: number) => invoke<TopicDetail | null>("get_topic", { id }),
-  createTopic: (name: string, skillId: number | null) => invoke<number>("create_topic", { name, skillId }),
+  createTopic: (name: string, skillId: number | null, parentId: number | null = null) =>
+    invoke<number>("create_topic", { name, skillId, parentId }),
+  renameFolder: (id: number, name: string) => invoke<void>("rename_folder", { id, name }),
+  moveTopic: (id: number, parentId: number | null) => invoke<void>("move_topic", { id, parentId }),
+  moveSources: (ids: number[], topicId: number | null) => invoke<void>("move_sources", { ids, topicId }),
   renameTopic: (id: number, name: string, skillId: number | null) => invoke<void>("rename_topic", { id, name, skillId }),
   mergeTopics: (from: number, into: number) => invoke<void>("merge_topics", { from, into }),
   deleteTopic: (id: number) => invoke<void>("delete_topic", { id }),
@@ -180,11 +189,14 @@ export const api = {
   listSources: (topicId: number | null = null) => invoke<SourceItem[]>("list_sources", { topicId }),
   getSource: (id: number) => invoke<Source | null>("get_source", { id }),
   deleteSource: (id: number) => invoke<void>("delete_source", { id }),
-  addUrl: (url: string, skillId: number | null) => invoke<number[]>("add_url", { url, skillId }),
-  addText: (title: string, text: string, url: string, skillId: number | null) =>
-    invoke<number>("add_text", { title, text, url, skillId }),
-  addFiles: (paths: string[], skillId: number | null) => invoke<number[]>("add_files", { paths, skillId }),
-  addCourseFolder: (path: string, skillId: number | null) => invoke<number[]>("add_course_folder", { path, skillId }),
+  addUrl: (url: string, skillId: number | null, topicId: number | null = null) =>
+    invoke<number[]>("add_url", { url, skillId, topicId }),
+  addText: (title: string, text: string, url: string, skillId: number | null, topicId: number | null = null) =>
+    invoke<number>("add_text", { title, text, url, skillId, topicId }),
+  addFiles: (paths: string[], skillId: number | null, topicId: number | null = null) =>
+    invoke<number[]>("add_files", { paths, skillId, topicId }),
+  addCourseFolder: (path: string, skillId: number | null, topicId: number | null = null) =>
+    invoke<number[]>("add_course_folder", { path, skillId, topicId }),
   retrySource: (id: number) => invoke<void>("retry_source", { id }),
   retryFailed: () => invoke<number>("retry_failed"),
   setSourceTopic: (id: number, topicId: number | null, newTopic: string | null) =>

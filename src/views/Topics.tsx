@@ -5,6 +5,7 @@ import { api, errText, fmtMinutes, Skill, Topic, TopicDetail } from "../api";
 import { renderMarkdown } from "../markdown";
 import SourceDetail from "../components/SourceDetail";
 import SourceRow from "../components/SourceRow";
+import { flatTree, indentName, subtree } from "../folders";
 
 export default function Topics({
   skills,
@@ -42,13 +43,14 @@ export default function Topics({
         </select>
       </div>
       <p className="muted">
-        ИИ сам раскладывает каждый материал по темам. В теме собраны все видео, статьи и книги по ней и общий конспект, который
+        ИИ сам раскладывает каждый материал по темам, а вручную их можно разложить по папкам во вкладке «Материалы». В теме собраны все видео, статьи и книги по ней и общий конспект, который
         обновляется после каждого нового материала.
       </p>
       {visible.length === 0 && <div className="empty">Тем пока нет. Добавьте несколько материалов, и они появятся здесь.</div>}
       <div className="topics">
         {visible.map((t) => (
           <button key={t.id} className="card topic-card" onClick={() => onOpen(t.id)}>
+            {t.path.length > 1 && <div className="muted small">{t.path.slice(0, -1).join(" / ")}</div>}
             <div className="topic-name">{t.name}</div>
             {t.skill_name && <div className="muted small">{t.skill_name}</div>}
             <div className="topic-stats">
@@ -187,16 +189,16 @@ function TopicPage({
           }
         >
           <option value="">Объединить с темой…</option>
-          {topics
-            .filter((x) => x.id !== id)
-            .map((x) => (
+          {flatTree(topics)
+            .filter(({ topic }) => !subtree(topics, id).has(topic.id))
+            .map(({ topic: x, depth }) => (
               <option key={x.id} value={x.id}>
-                {x.name}
+                {indentName(x.name, depth)}
               </option>
             ))}
         </select>
         <button className="danger" onClick={() => run(() => api.deleteTopic(id), () => (onChanged(), onBack()))}>
-          Удалить тему
+          Удалить тему (материалы останутся)
         </button>
       </div>
       {info && <p className="muted">{info}</p>}

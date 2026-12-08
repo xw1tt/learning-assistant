@@ -49,13 +49,13 @@ fn verdict_ru(v: &str) -> &'static str {
 }
 
 /// Папка темы относительно хранилища.
-fn rel_dir(folder: &str, skill: Option<&str>, topic: Option<&str>) -> PathBuf {
+fn rel_dir(folder: &str, skill: Option<&str>, topic: &[String]) -> PathBuf {
     let mut dir = PathBuf::new();
     for part in folder.split(['/', '\\']).filter(|p| !p.trim().is_empty() && *p != "..") {
         dir.push(sanitize(part));
     }
     dir.push(sanitize(skill.unwrap_or("Без навыка")));
-    if let Some(t) = topic {
+    for t in topic {
         dir.push(sanitize(t));
     }
     dir
@@ -67,12 +67,12 @@ fn link(rel: &Path, label: &str) -> String {
 }
 
 fn source_rel(folder: &str, src: &Source) -> PathBuf {
-    rel_dir(folder, src.item.skill_name.as_deref(), src.item.topic_name.as_deref())
+    rel_dir(folder, src.item.skill_name.as_deref(), &src.topic_path)
         .join(format!("{}.md", sanitize(&src.item.title)))
 }
 
 fn topic_rel(folder: &str, t: &Topic) -> PathBuf {
-    rel_dir(folder, t.skill_name.as_deref(), Some(&t.name)).join(format!("Тема — {}.md", sanitize(&t.name)))
+    rel_dir(folder, t.skill_name.as_deref(), &t.path).join(format!("Тема — {}.md", sanitize(&t.name)))
 }
 
 pub fn render_source(folder: &str, src: &Source, cards: &[QA]) -> String {
@@ -97,7 +97,7 @@ pub fn render_source(folder: &str, src: &Source, cards: &[QA]) -> String {
 
     md.push_str(&format!("# {}\n\n", it.title));
     if let Some(topic) = &it.topic_name {
-        let trel = rel_dir(folder, it.skill_name.as_deref(), Some(topic)).join(format!("Тема — {}.md", sanitize(topic)));
+        let trel = rel_dir(folder, it.skill_name.as_deref(), &src.topic_path).join(format!("Тема — {}.md", sanitize(topic)));
         md.push_str(&format!("Тема: {}\n", link(&trel, topic)));
     }
     if !it.url.is_empty() {
@@ -224,7 +224,7 @@ mod tests {
     }
     #[test]
     fn links_use_forward_slashes() {
-        let rel = rel_dir("Learning", Some("SQL"), Some("Индексы")).join("Видео 1.md");
+        let rel = rel_dir("Learning", Some("SQL"), &["Индексы".to_string()]).join("Видео 1.md");
         assert_eq!(link(&rel, "Видео 1"), "[[Learning/SQL/Индексы/Видео 1|Видео 1]]");
     }
 }
