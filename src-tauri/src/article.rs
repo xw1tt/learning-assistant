@@ -5,15 +5,49 @@ pub struct Article {
     pub text: String,
 }
 
+/// Сначала через прокси из настроек (или системный), при сетевой ошибке пробуем напрямую:
+/// российские сайты часто недоступны через зарубежный VPN и наоборот.
 pub async fn fetch(url: &str, proxy: &str) -> Result<Article, String> {
-    let http = crate::llm::client(proxy)?;
-    let resp = http.get(url).send().await.map_err(|e| format!("Не удалось открыть страницу: {e}"))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("Страница ответила {status}"));
-    }
-    let html = resp.text().await.map_err(|e| e.to_string())?;
+    let first = get_html(&crate::llm::client(proxy)?, url).await;
+    let html = match first {
+        Ok(h) => h,
+        Err(FetchErr::Http(msg)) => return Err(msg),
+        Err(FetchErr::Net(e1)) => match get_html(&crate::llm::direct_client()?, url).await {
+            Ok(h) => h,
+            Err(FetchErr::Http(msg)) => return Err(msg),
+            Err(FetchErr::Net(e2)) => {
+                return Err(format!(
+                    "Не удалось открыть страницу.\nЧерез прокси/VPN: {e1}\nНапрямую: {e2}\nМожно вставить текст статьи вручную во вкладке «Текст»."
+                ))
+            }
+        },
+    };
     extract(&html, url)
+}
+
+enum FetchErr {
+    /// Сайт ответил, но с ошибкой: повтор другим путём не поможет.
+    Http(String),
+    Net(String),
+}
+
+async fn get_html(http: &reqwest::Client, url: &str) -> Result<String, FetchErr> {
+    let resp = http
+        .get(url)
+        .header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+        .header("Accept-Language", "ru-RU,ru;q=0.9,en;q=0.8")
+        .send()
+        .await
+        .map_err(|e| FetchErr::Net(crate::llm::err_chain(&e)))?;
+    let status = resp.status();
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        // Часто это блокировка по IP: стоит попробовать другим путём.
+        return Err(FetchErr::Net(format!("сайт ответил {status}")));
+    }
+    if !status.is_success() {
+        return Err(FetchErr::Http(format!("Страница ответила {status}")));
+    }
+    resp.text().await.map_err(|e| FetchErr::Net(crate::llm::err_chain(&e)))
 }
 
 pub fn extract(html: &str, url: &str) -> Result<Article, String> {

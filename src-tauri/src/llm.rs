@@ -47,11 +47,39 @@ pub enum Material<'a> {
     Book { title: &'a str, chapters: &'a [(String, String)] },
 }
 
+/// Полный текст ошибки вместе с причинами: reqwest сам по себе пишет только «error sending request».
+pub fn err_chain(e: &dyn std::error::Error) -> String {
+    let mut out = e.to_string();
+    let mut cur = e.source();
+    while let Some(src) = cur {
+        let t = src.to_string();
+        if !out.contains(&t) {
+            out.push_str(": ");
+            out.push_str(&t);
+        }
+        cur = src.source();
+    }
+    out
+}
+
+/// Клиент без какого-либо прокси (ни из настроек, ни системного).
+pub fn direct_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(20))
+        .no_proxy()
+        .user_agent(UA)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36";
+
 pub fn client(proxy: &str) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .timeout(Duration::from_secs(900))
         .connect_timeout(Duration::from_secs(20))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36");
+        .user_agent(UA);
     if !proxy.trim().is_empty() {
         b = b.proxy(reqwest::Proxy::all(proxy.trim()).map_err(|e| format!("Неверный адрес прокси: {e}"))?);
     }
@@ -599,12 +627,13 @@ async fn ollama(s: &Settings, system: &str, prompt: &str, json_mode: bool) -> Re
 }
 
 fn net_err(who: &str, e: reqwest::Error) -> String {
+    let detail = err_chain(&e);
     if e.is_timeout() {
-        format!("{who}: превышено время ожидания")
+        format!("{who}: превышено время ожидания ({detail})")
     } else if e.is_connect() {
-        format!("{who}: нет соединения. Если сервис недоступен в вашем регионе, укажите прокси в настройках. ({e})")
+        format!("{who}: нет соединения. Если сервис недоступен в вашем регионе, укажите прокси в настройках. ({detail})")
     } else {
-        format!("{who}: {e}")
+        format!("{who}: {detail}")
     }
 }
 

@@ -186,6 +186,7 @@ export const api = {
   addFiles: (paths: string[], skillId: number | null) => invoke<number[]>("add_files", { paths, skillId }),
   addCourseFolder: (path: string, skillId: number | null) => invoke<number[]>("add_course_folder", { path, skillId }),
   retrySource: (id: number) => invoke<void>("retry_source", { id }),
+  retryFailed: () => invoke<number>("retry_failed"),
   setSourceTopic: (id: number, topicId: number | null, newTopic: string | null) =>
     invoke<void>("set_source_topic", { id, topicId, newTopic }),
   exportToObsidian: (id: number) => invoke<string>("export_to_obsidian", { id }),

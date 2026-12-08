@@ -176,6 +176,11 @@ export default function Library({
       <div className="split">
         <div className="list">
           <input placeholder="Поиск по названию и теме" value={filter} onChange={(e) => setFilter(e.target.value)} />
+          {sources.some((s) => s.status === "error") && (
+            <button onClick={() => wrap(async () => (await api.retryFailed(), []))}>
+              Повторить все с ошибкой ({sources.filter((s) => s.status === "error").length})
+            </button>
+          )}
           {visible.length === 0 && <p className="muted">Пока пусто.</p>}
           {visible.map((s) => (
             <SourceRow key={s.id} s={s} active={selected === s.id} onClick={() => setSelected(s.id)} />

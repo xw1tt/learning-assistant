@@ -17,10 +17,10 @@ async fn fetch_feed(http: &reqwest::Client, url: &str) -> Result<Vec<Item>, Stri
         .get(url)
         .send()
         .await
-        .map_err(|e| format!("{url}: {e}"))?
+        .map_err(|e| format!("{url}: {}", crate::llm::err_chain(&e)))?
         .bytes()
         .await
-        .map_err(|e| format!("{url}: {e}"))?;
+        .map_err(|e| format!("{url}: {}", crate::llm::err_chain(&e)))?;
     let feed = feed_rs::parser::parse(&bytes[..]).map_err(|e| format!("{url}: не RSS/Atom ({e})"))?;
     let mut out = Vec::new();
     for e in feed.entries.into_iter().take(50) {

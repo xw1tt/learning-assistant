@@ -526,6 +526,21 @@ fn retry_source(app: AppHandle, id: i64) -> Res<()> {
     Ok(())
 }
 
+/// Повторно отправляет в разбор все материалы с ошибкой.
+#[tauri::command]
+fn retry_failed(app: AppHandle) -> Res<usize> {
+    let ids: Vec<i64> = with_db(&app, |c| {
+        let mut st = c.prepare("SELECT id FROM sources WHERE status = 'error'")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        rows.collect()
+    })?;
+    for id in &ids {
+        with_db(&app, |c| c.execute("UPDATE sources SET status = 'processing', error = '' WHERE id = ?1", params![id]))?;
+        spawn_processing(app.clone(), *id);
+    }
+    Ok(ids.len())
+}
+
 /// Переносит материал в другую тему (или создаёт новую по имени).
 #[tauri::command]
 fn set_source_topic(app: AppHandle, id: i64, topic_id: Option<i64>, new_topic: Option<String>) -> Res<()> {
@@ -1200,6 +1215,7 @@ pub fn run() {
             add_files,
             add_course_folder,
             retry_source,
+            retry_failed,
             set_source_topic,
             export_to_obsidian,
             list_inbox,
