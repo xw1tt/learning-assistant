@@ -206,6 +206,9 @@ pub struct Settings {
     pub ffmpeg_path: String,
     pub whisper_cli_path: String,
     pub whisper_model_path: String,
+
+    /// Глубина разбора: brief | normal | deep
+    pub depth: String,
 }
 
 impl Settings {
@@ -230,6 +233,9 @@ impl Settings {
         set(&mut self.obsidian_folder, "Learning");
         set(&mut self.output_language, "русский");
         set(&mut self.transcriber, "gemini");
+        if !matches!(self.depth.as_str(), "brief" | "normal" | "deep") {
+            self.depth = "normal".into();
+        }
         set(&mut self.ffmpeg_path, "ffmpeg");
         set(&mut self.whisper_cli_path, "whisper-cli");
         if self.bridge_token.trim().is_empty() {

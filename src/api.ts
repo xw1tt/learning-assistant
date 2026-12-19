@@ -30,6 +30,7 @@ export interface Settings {
   ffmpeg_path: string;
   whisper_cli_path: string;
   whisper_model_path: string;
+  depth: "brief" | "normal" | "deep";
 }
 
 export interface Skill {

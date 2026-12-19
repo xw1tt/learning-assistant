@@ -676,6 +676,7 @@ struct Loaded {
     content: String,
     skill_id: Option<i64>,
     topic_id: Option<i64>,
+    duration_sec: i64,
 }
 
 /// Конвейер: получить содержимое → выжимка ИИ → тема, факты, повторы, карточки → Obsidian.
@@ -684,7 +685,7 @@ async fn process_source(app: &AppHandle, id: i64) -> Res<Option<i64>> {
     let (settings, src) = with_db(app, |c| {
         let s = db::load_settings(c)?;
         let src = c.query_row(
-            "SELECT kind, url, title, file_path, content, skill_id, topic_id FROM sources WHERE id = ?1",
+            "SELECT kind, url, title, file_path, content, skill_id, topic_id, duration_sec FROM sources WHERE id = ?1",
             params![id],
             |r| {
                 Ok(Loaded {
@@ -695,6 +696,7 @@ async fn process_source(app: &AppHandle, id: i64) -> Res<Option<i64>> {
                     content: r.get(4)?,
                     skill_id: r.get(5)?,
                     topic_id: r.get(6)?,
+                    duration_sec: r.get(7)?,
                 })
             },
         )?;
@@ -745,10 +747,14 @@ async fn process_source(app: &AppHandle, id: i64) -> Res<Option<i64>> {
         "youtube" => {
             let mut text = src.content.clone();
             let mut ytdlp_err = String::new();
+            let mut duration_sec = src.duration_sec;
             if text.is_empty() {
                 match youtube::fetch(&src.url, &settings.ytdlp_path, &settings.proxy, &settings.sub_langs).await {
                     Ok(info) => {
                         title = info.title.clone();
+                        if info.duration_sec > 0 {
+                            duration_sec = info.duration_sec;
+                        }
                         text = info.transcript.unwrap_or_default();
                         set_meta(&title, info.duration_sec, &text)?;
                     }
@@ -757,7 +763,7 @@ async fn process_source(app: &AppHandle, id: i64) -> Res<Option<i64>> {
                 }
             }
             if text.trim().is_empty() {
-                llm::digest(&settings, &ctx, llm::Material::YoutubeVideo { url: &src.url })
+                llm::digest(&settings, &ctx, llm::Material::YoutubeVideo { url: &src.url, duration_sec })
                     .await
                     .map_err(|err| if ytdlp_err.is_empty() { err } else { format!("{err}\n\nСубтитры не получены: {ytdlp_err}") })?
             } else {
@@ -804,7 +810,7 @@ async fn process_source(app: &AppHandle, id: i64) -> Res<Option<i64>> {
                     } else {
                         set_meta(&title, duration, "")?;
                         let uri = llm::gemini_upload(&settings, &audio, "audio/mpeg").await?;
-                        llm::digest(&settings, &ctx, llm::Material::GeminiFile { title: &title, uri: &uri, mime: "audio/mpeg" }).await
+                        llm::digest(&settings, &ctx, llm::Material::GeminiFile { title: &title, uri: &uri, mime: "audio/mpeg", duration_sec: duration }).await
                     }
                 }
                 .await;

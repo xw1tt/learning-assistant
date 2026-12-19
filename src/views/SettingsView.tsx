@@ -110,6 +110,14 @@ export default function SettingsView() {
           Язык конспектов
           <input value={s.output_language} onChange={(e) => set("output_language", e.target.value)} />
         </label>
+        <label>
+          Глубина разбора
+          <select value={s.depth} onChange={(e) => set("depth", e.target.value as Settings["depth"])}>
+            <option value="brief">Кратко: только главное</option>
+            <option value="normal">Обычно: объём выжимки растёт с длиной материала</option>
+            <option value="deep">Подробно: в 1,6 раза больше фактов и карточек, длинное разбирается по частям</option>
+          </select>
+        </label>
       </section>
 
       <section className="card">
